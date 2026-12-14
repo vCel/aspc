@@ -312,23 +312,84 @@ pub fn write_native(
     Ok(written)
 }
 
-/// Does any agent in the OpenCode config have its own rules that could allow
-/// `action`? An agent whose rules aren't in the list format counts as yes.
+/// Does any agent in this OpenCode config have its own rules that could allow
+/// `action`? Agents live under `agent` or `agents`; an agent whose rules
+/// aren't in the list format, or an agent table aspc can't read, counts as yes.
 fn agents_may_allow(cfg: &Value, action: &str) -> bool {
-    let Some(agents) = cfg.get("agent").and_then(Value::as_object) else { return false };
-    agents.values().any(|a| {
-        if a.get("permission").is_some() {
-            return true;
-        }
-        match a.get("permissions") {
-            None | Some(Value::Null) => false,
-            Some(Value::Array(list)) => list.iter().any(|e| {
-                let act = e.get("action").and_then(Value::as_str).unwrap_or("*");
-                glob_match(act, action) && e.get("effect").and_then(Value::as_str) == Some("allow")
-            }),
-            Some(_) => true,
-        }
+    ["agent", "agents"].iter().any(|key| match cfg.get(*key) {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(agents)) => agents.values().any(|a| {
+            if a.get("permission").is_some() {
+                return true;
+            }
+            match a.get("permissions") {
+                None | Some(Value::Null) => false,
+                Some(Value::Array(list)) => list.iter().any(|e| {
+                    let act = e.get("action").and_then(Value::as_str).unwrap_or("*");
+                    glob_match(act, action) && e.get("effect").and_then(Value::as_str) == Some("allow")
+                }),
+                Some(_) => true,
+            }
+        }),
+        Some(_) => true,
     })
+}
+
+/// The places OpenCode reads config and agent files from besides the
+/// project's own `opencode.json`: the user's global config folder, and
+/// `OPENCODE_CONFIG` / `OPENCODE_CONFIG_DIR` when set.
+fn opencode_other_places(root: &Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let mut dirs = vec![root.join(".opencode")];
+    // Tests look at the project only, so a developer's own OpenCode setup
+    // can't change what they see.
+    if cfg!(test) {
+        return (dirs, Vec::new());
+    }
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
+        dirs.push(Path::new(&x).join("opencode"));
+    }
+    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        dirs.push(Path::new(&h).join(".config/opencode"));
+    }
+    if let Some(d) = std::env::var_os("OPENCODE_CONFIG_DIR") {
+        dirs.push(d.into());
+    }
+    let mut files: Vec<std::path::PathBuf> = dirs
+        .iter()
+        .filter(|d| !d.ends_with(".opencode"))
+        .flat_map(|d| ["opencode.json", "opencode.jsonc", "config.json"].map(|f| d.join(f)))
+        .collect();
+    if let Some(f) = std::env::var_os("OPENCODE_CONFIG") {
+        files.push(f.into());
+    }
+    (dirs, files)
+}
+
+/// Could an OpenCode agent defined outside the project's `opencode.json`
+/// change what happens to `action`? The hook doesn't know which agent runs,
+/// so an agent file (`agent/*.md`, `agents/*.md`) that sets permissions, an
+/// agent in another config with rules that could allow it, or a config
+/// aspc can't read all count as yes.
+fn other_agents_may_allow(root: &Path, action: &str) -> bool {
+    let (dirs, files) = opencode_other_places(root);
+    agents_elsewhere_may_allow(&dirs, &files, action)
+}
+
+fn agents_elsewhere_may_allow(dirs: &[std::path::PathBuf], files: &[std::path::PathBuf], action: &str) -> bool {
+    let agent_file_sets_rules = dirs.iter().flat_map(|d| [d.join("agent"), d.join("agents")]).any(|d| {
+        fs::read_dir(&d).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                let p = e.path();
+                p.extension().is_some_and(|x| x == "md")
+                    && fs::read_to_string(&p).map_or(true, |t| t.to_ascii_lowercase().contains("permission"))
+            })
+        })
+    });
+    agent_file_sets_rules
+        || files.iter().any(|f| match fs::read_to_string(f) {
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            Ok(t) => serde_json::from_str::<Value>(&t).map_or(true, |cfg| agents_may_allow(&cfg, action)),
+        })
 }
 
 /// Has the Codex session that sent this call loaded aspc's rules? Codex reads
@@ -385,7 +446,8 @@ pub fn covers(root: &Path, tool: &str, rule: &str) -> bool {
             // An agent's own rules come after these and the hook doesn't know
             // which agent runs, so any agent rule that could allow the action
             // ends the cover.
-            if agents_may_allow(&cfg, opencode_entry(rule).map_or("", |(a, _)| a)) {
+            let action = opencode_entry(rule).map_or("", |(a, _)| a);
+            if agents_may_allow(&cfg, action) || other_agents_may_allow(root, action) {
                 return false;
             }
             let ours = record_list(&rec, "opencode_entries");
@@ -507,6 +569,32 @@ mod tests {
         fs::write(dir.join("opencode.json"), with_agent.to_string()).unwrap();
         assert!(!covers(&dir, "opencode", &asks[1]));
         assert!(covers(&dir, "opencode", &asks[0]));
+        // The same under `agents`, and an agent table in another shape.
+        let mut plural = cfg.clone();
+        plural["agents"] = json!({ "ship": { "permissions": [{ "action": "*", "effect": "allow" }] } });
+        fs::write(dir.join("opencode.json"), plural.to_string()).unwrap();
+        assert!(!covers(&dir, "opencode", &asks[1]));
+        plural["agents"] = json!(["ship"]);
+        fs::write(dir.join("opencode.json"), plural.to_string()).unwrap();
+        assert!(!covers(&dir, "opencode", &asks[1]));
+        // A Markdown agent that sets permissions could win too; one that
+        // doesn't leaves the cover alone.
+        fs::write(dir.join("opencode.json"), cfg.to_string()).unwrap();
+        fs::create_dir_all(dir.join(".opencode/agent")).unwrap();
+        fs::write(dir.join(".opencode/agent/docs.md"), "---\ndescription: writes docs\n---\nWrite docs.\n").unwrap();
+        assert!(covers(&dir, "opencode", &asks[1]));
+        fs::write(dir.join(".opencode/agent/ship.md"), "---\npermission:\n  bash: allow\n---\nShip it.\n").unwrap();
+        assert!(!covers(&dir, "opencode", &asks[1]));
+        fs::remove_dir_all(dir.join(".opencode")).unwrap();
+        // The user's global config counts the same way.
+        let global = dir.join("global");
+        fs::create_dir_all(&global).unwrap();
+        let conf = global.join("opencode.json");
+        assert!(!agents_elsewhere_may_allow(std::slice::from_ref(&global), std::slice::from_ref(&conf), "shell"));
+        fs::write(&conf, json!({ "agent": { "ship": { "permissions": [{ "action": "sh*", "effect": "allow" }] } } }).to_string()).unwrap();
+        assert!(agents_elsewhere_may_allow(std::slice::from_ref(&global), std::slice::from_ref(&conf), "shell"));
+        fs::write(&conf, "{ // a comment aspc can't read\n}").unwrap();
+        assert!(agents_elsewhere_may_allow(std::slice::from_ref(&global), std::slice::from_ref(&conf), "shell"));
         // A Codex session is trusted only when it started after the rules.
         assert!(!codex_rules_loaded(&dir, None));
         let missing = dir.join("missing.jsonl");
