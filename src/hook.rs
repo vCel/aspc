@@ -657,7 +657,8 @@ fn shell_scripts(words: &[String]) -> Vec<String> {
 
 /// The simple commands in a shell line, each as its words, read the way the
 /// shell reads them: quotes join a word and are dropped (`a'pp'rove`, `'x;y'`),
-/// a separator counts only outside quotes, `$(...)` and backticks are commands
+/// a separator counts only outside quotes, a `#` that starts a word starts a
+/// comment to the end of the line, `$(...)` and backticks are commands
 /// of their own (also inside double quotes), and a redirection (`>/dev/null`,
 /// `2>&1`, `> 'x;y'`) is taken out of the command it sits in. Backslashes are
 /// kept in the word, so a Windows path still names its program.
@@ -788,6 +789,11 @@ fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
                 }
             }
             (Q::None, ';' | '&' | '|' | '\n' | '(' | ')' | '`') => cur.end_cmd(&mut out),
+            (Q::None, '#') if !cur.in_word => {
+                // A comment: the shell drops it up to the end of the line,
+                // quotes and all, so its words neither count nor hide the next line.
+                while chars.next_if(|n| *n != '\n').is_some() {}
+            }
             (Q::None, _) => {
                 cur.in_word = true;
                 cur.word.push(c);
@@ -2009,6 +2015,7 @@ mod tests {
         assert_ne!(eval_hook(&s, &bash("aspc baseline --prune"), &r).decision, "ask");
         // `baseline` as an option's value is no baseline run.
         assert_ne!(eval_hook(&s, &bash("aspc check --root baseline"), &r).decision, "ask");
+        assert_ne!(eval_hook(&s, &bash("aspc check # aspc baseline"), &r).decision, "ask");
         if !architect_mode() {
             for cmd in [
                 "aspc --color always baseline",
@@ -2019,6 +2026,8 @@ mod tests {
                 "sh -c 'aspc baseline'",
                 "bash -lc \"cd sub && aspc baseline\"",
                 "eval aspc baseline",
+                "aspc --color always baseline # --prune",
+                "# don't prune\naspc baseline",
                 "aspc baseline --prune && aspc baseline",
             ] {
                 assert_eq!(eval_hook(&s, &bash(cmd), &r).decision, "ask", "{cmd}");
@@ -2397,6 +2406,8 @@ mod tests {
             "eval 'aspc approve 0123abcd'",
             "cmd /c aspc approve 0123abcd",
             "pwsh -Command \"aspc approve 0123abcd\"",
+            "# it's mine\naspc approve 0123abcd",
+            "aspc a#b; aspc approve 0123abcd",
         ] {
             assert!(runs_aspc_approve(cmd), "{cmd}");
         }
@@ -2407,6 +2418,7 @@ mod tests {
             "aspc check --root approve",
             "sh -c 'aspc check' approve",
             "bash approve.sh",
+            "aspc check # aspc approve 0123abcd",
         ] {
             assert!(!runs_aspc_approve(cmd), "{cmd}");
         }

@@ -15,7 +15,8 @@
   elsewhere on the line no longer get past it. It, and the guards on
   `approve` and `init`, also read scripts passed to `sh -c`, `eval`,
   `cmd /c` or `pwsh -c`, and count only the subcommand itself, so
-  `aspc check --root baseline` no longer asks.
+  `aspc check --root baseline` no longer asks. Shell comments are skipped,
+  so `# --prune` or a quote in a comment no longer changes what they see.
 - Rust edition 2024 (was 2021). Building aspc now needs Rust 1.90 or
   newer, set as `rust-version` in `Cargo.toml`.
 - Before handing an ask to Codex's or OpenCode's own prompt, aspc checks that
