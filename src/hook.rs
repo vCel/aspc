@@ -598,7 +598,9 @@ fn program(words: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < words.len() {
         let w = &words[i];
-        if is_assignment(w) {
+        // Shell keywords that come before a command (`then aspc ...`,
+        // `! aspc ...`) are not its program.
+        if is_assignment(w) || matches!(w.as_str(), "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "coproc") {
             i += 1;
             continue;
         }
@@ -646,8 +648,7 @@ fn program(words: &[String]) -> Option<usize> {
 /// comment or an echoed string counts too, so it asks more than it needs to,
 /// never less.
 fn text_may_run_aspc(cmd: &str, sub: &str) -> bool {
-    cmd.split(|c: char| ";&|\n()#'\"`[],".contains(c)).any(|segment| {
-        let words = text_words(segment);
+    let reads = |words: &[String]| {
         // pruned[i]: a `--prune` comes at or after word i.
         let mut pruned = vec![false; words.len() + 1];
         for i in (0..words.len()).rev() {
@@ -656,7 +657,44 @@ fn text_may_run_aspc(cmd: &str, sub: &str) -> bool {
         words.iter().enumerate().any(|(i, w)| {
             is_aspc(w) && subcommand(&words[i + 1..]).as_deref() == Some(sub) && (sub != "baseline" || !pruned[i + 1])
         })
+    };
+    unquote_words(cmd).split(|c: char| ";&|\n()#'\"`[],".contains(c)).any(|segment| {
+        // Two readings, and either one asks: shell words without their
+        // redirections, and every run of path characters, which also finds
+        // `aspc` inside other languages' quoting (`%x{aspc baseline}`,
+        // `qq<aspc baseline>`).
+        let loose: Vec<String> = segment
+            .split(|c: char| !(c.is_alphanumeric() || "._-/\\:".contains(c)))
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect();
+        reads(&text_words(segment)) || reads(&loose)
     })
+}
+
+/// The text with quotes taken off words that are whole and plain inside them
+/// (`'--prune'`), which the shell passes as the bare word. Quotes around
+/// anything else stay, so a quoted script is still read apart from its command.
+fn unquote_words(cmd: &str) -> String {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if (c == '\'' || c == '"') && (i == 0 || chars[i - 1].is_whitespace()) {
+            let plain = |d: &char| d.is_alphanumeric() || "-_./:=@+".contains(*d);
+            let len = chars[i + 1..].iter().take_while(|d| plain(d)).count();
+            let end = i + 1 + len;
+            if len > 0 && chars.get(end) == Some(&c) && chars.get(end + 1).is_none_or(|d| d.is_whitespace()) {
+                out.extend(&chars[i + 1..end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// The words of a stretch of text, split at anything but word characters,
@@ -2298,6 +2336,12 @@ mod tests {
                 "as''pc baseline --prune; python3 -c 'import os; os.system(\"aspc baseline\")'",
                 "cmd /c \"aspc >nul init\"",
                 "cmd /k aspc >nul init",
+                "ruby -e '%x{aspc baseline}'",
+                "perl -e 'system qq<aspc baseline>'",
+                "perl -e 'qx[aspc init]'",
+                "aspc baseline >--prune",
+                "if true; then aspc init; fi",
+                "while read x; do as''pc baseline; done",
             ] {
                 assert_eq!(eval_hook(&s, &bash(cmd), &r).decision, "ask", "{cmd}");
             }
@@ -2311,6 +2355,9 @@ mod tests {
             assert_eq!(eval_hook(&s, &bash("sh -c 'echo aspc approve 0123abcd'"), &r).decision, "ask");
         }
         assert_ne!(eval_hook(&s, &bash("aspc --color never baseline --prune"), &r).decision, "ask");
+        for cmd in ["aspc baseline '--prune'", "aspc baseline \"--prune\"", "aspc 'baseline' '--prune'"] {
+            assert_ne!(eval_hook(&s, &bash(cmd), &r).decision, "ask", "{cmd}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -2699,6 +2746,16 @@ mod tests {
             "sudo -u root aspc approve 0123abcd",
             "timeout 5 aspc approve 0123abcd",
             "FOO=1 nohup aspc approve 0123abcd",
+            "if true; then aspc approve 0123abcd; fi",
+            "if true; then as''pc approve 0123abcd; fi",
+            "if aspc approve 0123abcd; then :; fi",
+            "while true; do aspc approve 0123abcd; done",
+            "until false; do aspc approve 0123abcd; done",
+            "for i in 1; do aspc approve 0123abcd; done",
+            "if false; then :; else aspc approve 0123abcd; fi",
+            "if false; then :; elif aspc approve 0123abcd; then :; fi",
+            "! aspc approve 0123abcd",
+            "coproc aspc approve 0123abcd",
         ] {
             assert!(runs_aspc_approve(cmd), "{cmd}");
         }

@@ -494,7 +494,8 @@ replaces in each, and the task, so an edit with other content needs its own
 approval. Agents can't approve themselves through their tools: commands that
 run `aspc ... approve` (with any spacing, quoting or options, also inside a
 script passed to `sh -c`, `eval`, `cmd /c` or `pwsh -c`, or behind `env`, `sudo`,
-`xargs` and the like) and `.aspc/approvals` are refused, and `.aspc/` can't be
+`xargs` and the like, or after shell keywords such as `then` and `do`) and
+`.aspc/approvals` are refused, and `.aspc/` can't be
 edited. Only aspc in a command's program position counts, so
 `echo aspc approve` is not refused. A command whose text still reads as
 `aspc approve`, `init` or `baseline` (without `--prune`) anywhere, such as a

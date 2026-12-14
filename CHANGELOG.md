@@ -23,9 +23,11 @@
   can't follow (a `python -c` or `node -e` script, a heredoc) asks. Each
   place is judged on its own, and redirections (`>nul`, `2>&1`,
   `{fd}>file`) are left out, in `cmd` scripts too. Only aspc as the program
-  (also behind `env`, `sudo`, `xargs`, `timeout`, `nohup` and the like)
-  is refused, so a script that only prints `aspc approve` is asked about
-  instead.
+  (also behind `env`, `sudo`, `xargs`, `timeout`, `nohup` and the like,
+  or after `then`, `do`, `else`, `!` and other shell keywords) is refused,
+  so a script that only prints `aspc approve` is asked about instead. The
+  backstop also finds aspc inside other languages' quoting, such as Ruby's
+  `%x{...}` or Perl's `qq<...>`, and reads `'--prune'` as `--prune`.
 - Rust edition 2024 (was 2021). Building aspc now needs Rust 1.90 or
   newer, set as `rust-version` in `Cargo.toml`.
 - Before handing an ask to Codex's or OpenCode's own prompt, aspc checks that
