@@ -441,7 +441,8 @@ permission settings, and the tool shows its own approval prompt:
   rule with no folder gets one for the file at the root. If any agent could
   have its own rules that allow the action (under `agent` or `agents` in the
   project's or your global config, or a Markdown agent in an `agent/` or
-  `agents/` folder that sets permissions), or a config can't be read, the hook
+  `agents/` folder, or a folder under it, that sets permissions), or a config
+  or agent folder can't be read, the hook
   keeps the ask with `aspc approve`, since it can't tell which agent is
   running. The hook
   hands an ask to OpenCode or Codex only while their settings still hold it,

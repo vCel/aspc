@@ -365,6 +365,26 @@ fn opencode_other_places(root: &Path) -> (Vec<std::path::PathBuf>, Vec<std::path
     (dirs, files)
 }
 
+/// Does any Markdown agent in this folder, or a folder under it, set
+/// permissions? A folder or file that can't be read counts as yes, and so
+/// does nesting deeper than aspc looks.
+fn md_agent_sets_rules(dir: &Path, depth: usize) -> bool {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().any(|e| {
+        let Ok(e) = e else { return true };
+        let p = e.path();
+        if p.is_dir() {
+            depth >= 8 || md_agent_sets_rules(&p, depth + 1)
+        } else {
+            p.extension().is_some_and(|x| x == "md")
+                && fs::read_to_string(&p).map_or(true, |t| t.to_ascii_lowercase().contains("permission"))
+        }
+    })
+}
+
 /// Could an OpenCode agent defined outside the project's `opencode.json`
 /// change what happens to `action`? The hook doesn't know which agent runs,
 /// so an agent file (`agent/*.md`, `agents/*.md`) that sets permissions, an
@@ -376,15 +396,8 @@ fn other_agents_may_allow(root: &Path, action: &str) -> bool {
 }
 
 fn agents_elsewhere_may_allow(dirs: &[std::path::PathBuf], files: &[std::path::PathBuf], action: &str) -> bool {
-    let agent_file_sets_rules = dirs.iter().flat_map(|d| [d.join("agent"), d.join("agents")]).any(|d| {
-        fs::read_dir(&d).is_ok_and(|entries| {
-            entries.flatten().any(|e| {
-                let p = e.path();
-                p.extension().is_some_and(|x| x == "md")
-                    && fs::read_to_string(&p).map_or(true, |t| t.to_ascii_lowercase().contains("permission"))
-            })
-        })
-    });
+    let agent_file_sets_rules =
+        dirs.iter().flat_map(|d| [d.join("agent"), d.join("agents")]).any(|d| md_agent_sets_rules(&d, 0));
     agent_file_sets_rules
         || files.iter().any(|f| match fs::read_to_string(f) {
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
@@ -584,6 +597,16 @@ mod tests {
         fs::write(dir.join(".opencode/agent/docs.md"), "---\ndescription: writes docs\n---\nWrite docs.\n").unwrap();
         assert!(covers(&dir, "opencode", &asks[1]));
         fs::write(dir.join(".opencode/agent/ship.md"), "---\npermission:\n  bash: allow\n---\nShip it.\n").unwrap();
+        assert!(!covers(&dir, "opencode", &asks[1]));
+        fs::remove_file(dir.join(".opencode/agent/ship.md")).unwrap();
+        // Agents in subfolders count too.
+        fs::create_dir_all(dir.join(".opencode/agents/team")).unwrap();
+        fs::write(dir.join(".opencode/agents/team/ship.md"), "---\npermission:\n  bash: allow\n---\n").unwrap();
+        assert!(!covers(&dir, "opencode", &asks[1]));
+        fs::remove_dir_all(dir.join(".opencode/agents")).unwrap();
+        assert!(covers(&dir, "opencode", &asks[1]));
+        // A folder aspc can't look into keeps the ask.
+        fs::write(dir.join(".opencode/agents"), "not a folder").unwrap();
         assert!(!covers(&dir, "opencode", &asks[1]));
         fs::remove_dir_all(dir.join(".opencode")).unwrap();
         // The user's global config counts the same way.
