@@ -139,6 +139,9 @@ pub fn is_protected(rel: &str) -> bool {
         || rel.starts_with(".clinerules/hooks/")
         || rel == ".agents/hooks.json"
         || rel.starts_with(".opencode/plugins/")
+        // the permission settings init writes aspc's asks into
+        || rel == "opencode.json"
+        || rel == "opencode.jsonc"
 }
 
 #[cfg(test)]

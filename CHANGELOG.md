@@ -24,14 +24,21 @@ only Claude Code.
 ## Changed
 - A Codex patch that changes several files is checked file by file, and is
   denied if any of them is protected.
-- Where a tool can't ask the user from a hook (Codex, Cline, OpenCode), an ask
-  refuses the call with a code. The user runs `aspc approve <code>` and the
+- `init` copies `config: ask:` and `deny:` rules into Codex's and OpenCode's
+  own permission settings (`.codex/rules/aspc.rules`, and `permissions` in
+  `opencode.json`), so those tools show their own approval prompt. aspc's
+  OpenCode entries go last and are replaced on each `init`; the user's own are
+  kept. `.aspc/native.json` records what was copied, and the hook lets those
+  asks through to the tool's prompt.
+- Where the tool can't show its own prompt (Cline, and asks that Codex's and
+  OpenCode's settings can't express), an ask refuses the call with a code. The user runs `aspc approve <code>` and the
   agent's next try of that exact action goes through once, within 15 minutes.
   Agents can't run `aspc approve` or edit `.aspc/approvals` themselves.
 - Cline is checked when it tries to finish a task (`attempt_completion`) and
   sent back once when rules still fail, like Stop in the other tools. `init`
   writes Cline's `PreToolUse` hook whenever `turn_end` is used.
 - `init` writes `.aspc/.gitignore` so approvals stay out of git.
+- `opencode.json` and `opencode.jsonc` are protected from agent edits too.
 - The other tools' hook settings are protected like `.claude/`: agents can't
   edit them, Bash commands that mention them ask first, and the pre-commit
   hook blocks commits that change them. The pre-commit check now also matches
@@ -48,6 +55,8 @@ only Claude Code.
 - That Cline's `PreToolUse` hook sees `attempt_completion` comes from how its
   tools work, not from its hook docs; `TaskComplete` feedback stays as a
   fallback.
+- The generated `.codex/rules/aspc.rules` follows Codex's rules docs but
+  hasn't been run through `codex execpolicy check`.
 
 # aspc 0.12.1
 

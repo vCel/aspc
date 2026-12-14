@@ -6,6 +6,7 @@ mod approve;
 mod harness;
 mod hook;
 mod mcp;
+mod native;
 mod parser;
 mod paths;
 mod resolve;

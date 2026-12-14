@@ -221,6 +221,12 @@ pub struct HookVerdict {
     /// user approves with `aspc approve`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// `config: ask:` rules behind an ask, which a tool's own settings may cover.
+    #[serde(skip)]
+    pub config_asks: Vec<String>,
+    /// Set when an ask came from anything other than a `config: ask:` rule.
+    #[serde(skip)]
+    pub other_ask: bool,
 }
 
 impl HookVerdict {
@@ -230,10 +236,21 @@ impl HookVerdict {
     }
 
     fn ask(&mut self, reason: impl Into<String>) {
+        self.other_ask = true;
+        self.ask_quietly(reason);
+    }
+
+    fn ask_quietly(&mut self, reason: impl Into<String>) {
         if self.decision != "deny" {
             self.decision = "ask".into();
         }
         self.reasons.push(reason.into());
+    }
+
+    /// An ask from a `config: ask:` rule.
+    fn ask_config(&mut self, rule: &str) {
+        self.config_asks.push(rule.to_string());
+        self.ask_quietly(format!("aspc config asks before `{rule}`"));
     }
 
     /// Adds another verdict's findings (for a call that touches several files).
@@ -254,6 +271,8 @@ impl HookVerdict {
         add(&mut self.run, other.run);
         add(&mut self.cards, other.cards);
         add(&mut self.violations, other.violations);
+        add(&mut self.config_asks, other.config_asks);
+        self.other_ask |= other.other_ask;
         add(&mut self.warnings, other.warnings);
         add(&mut self.errors, other.errors);
         self.agents.extend(other.agents);
@@ -480,6 +499,7 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
                 ".clinerules/hooks",
                 ".agents/hooks",
                 ".opencode/plugins",
+                "opencode.json",
             ];
             if let Some(hit) = WATCH.iter().find(|w| cmd.contains(*w)) {
                 verdict.ask(format!("command touches aspc's own guard rails (`{hit}`)"));
@@ -596,7 +616,7 @@ pub fn eval_hook(spec: &Spec, ev: &HookEvent, root: &RootPaths) -> HookVerdict {
         if let Some(r) = spec.config.deny.iter().find(|r| perm_matches(r, ev)) {
             e.v.deny(format!("denied by aspc config rule `{r}`"));
         } else if let Some(r) = spec.config.ask.iter().find(|r| perm_matches(r, ev)) {
-            e.v.ask(format!("aspc config asks before `{r}`"));
+            e.v.ask_config(r);
         }
     }
 
@@ -1239,6 +1259,25 @@ fn resolve_format(format: Format, ev: &HookEvent) -> Format {
     }
 }
 
+/// Will the tool itself prompt for every reason behind this ask? Only when
+/// each came from a `config: ask:` rule that init wrote into the tool's own
+/// settings. OpenCode may not split shell chains, so there only a single
+/// command counts.
+fn natively_asked(verdict: &HookVerdict, ev: &HookEvent, fmt: Format, root: &std::path::Path) -> bool {
+    let tool = match fmt {
+        Format::Codex => "codex",
+        Format::OpenCode => "opencode",
+        _ => return false,
+    };
+    if verdict.other_ask || verdict.config_asks.is_empty() {
+        return false;
+    }
+    if tool == "opencode" && ev.cmd.as_deref().is_some_and(|c| cmd_segments(c).len() > 1) {
+        return false;
+    }
+    verdict.config_asks.iter().all(|r| crate::native::covers(root, tool, r))
+}
+
 /// Tools whose hooks can't ask the user: there an ask needs `aspc approve`.
 fn cannot_ask(format: Format) -> bool {
     matches!(format, Format::Codex | Format::Cline | Format::OpenCode)
@@ -1343,8 +1382,15 @@ pub fn run_hook(
         };
         verdict.merge(eval_hook(spec, &one, root));
     }
-    // Where the tool can't ask, an ask waits for `aspc approve <code>`.
-    if ev.event == "pre_tool" && verdict.decision == "ask" && cannot_ask(resolve_format(format, &ev)) {
+    let fmt = resolve_format(format, &ev);
+    // Asks that init copied into the tool's own permission settings pass
+    // through here, so the tool shows its own approval prompt.
+    if ev.event == "pre_tool" && verdict.decision == "ask" && natively_asked(&verdict, &ev, fmt, &root.given) {
+        verdict.decision = "allow".into();
+        verdict.reasons.clear();
+    }
+    // Any other ask, where the tool can't ask, waits for `aspc approve <code>`.
+    if ev.event == "pre_tool" && verdict.decision == "ask" && cannot_ask(fmt) {
         let code = crate::approve::code_for(&ev);
         if crate::approve::take(&root.given, &code) {
             verdict.decision = "allow".into();
@@ -1649,6 +1695,31 @@ mod tests {
         assert!(out.contains("\"deny\""), "an approval is used once");
         let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::ZCode, None).unwrap();
         assert!(out.contains("\"ask\""), "Z Code can ask");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn asks_in_the_tools_own_settings_use_the_tools_prompt() {
+        let (r, d) = root();
+        let s = spec("config:\n  ask: \"Bash(npm install:*)\"\n");
+        crate::native::write_native(&r.given, "MARK", &s.config.ask, &[], true, true).unwrap();
+        let input = claude("PreToolUse", "Bash", json!({"command": "npm install left-pad"}));
+        // Codex's own rules prompt, so the hook lets the command through.
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(!out.contains("permissionDecision"), "{out}");
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::OpenCode, None).unwrap();
+        assert!(!out.contains("block"), "{out}");
+        // OpenCode may not split a chain, so a chained command still needs a code.
+        let chained = claude("PreToolUse", "Bash", json!({"command": "cd web && npm install x"}));
+        let (out, _) = run_hook(&s, "pre_tool", &chained, &r, Format::OpenCode, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        // Cline has no permission settings: still a code.
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Cline, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        // An ask the settings can't express still needs a code in Codex.
+        let base = claude("PreToolUse", "Bash", json!({"command": "aspc baseline"}));
+        let (out, _) = run_hook(&s, "pre_tool", &base, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
         let _ = std::fs::remove_dir_all(d);
     }
 

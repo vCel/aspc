@@ -371,6 +371,17 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
             other => return Err(format!("unknown target `{other}`")),
         }
     }
+    // Asks and denies go into Codex's and OpenCode's own permission settings,
+    // so those tools show their own approval prompt.
+    let has = |t: &str| others.iter().any(|x| x == t);
+    written.extend(crate::native::write_native(
+        root,
+        MARK,
+        &spec.config.ask,
+        &spec.config.deny,
+        has("codex"),
+        has("opencode"),
+    )?);
     Ok(written)
 }
 

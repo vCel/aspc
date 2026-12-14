@@ -402,18 +402,40 @@ config:
 | Tool | `init` writes | `pre_tool` | `write` / `read` | `turn_end` |
 |---|---|---|---|---|
 | Claude Code | `.claude/settings.json` | deny or ask | feedback after the edit | stops the turn once |
-| Codex | `.codex/hooks.json` | deny, or ask with `aspc approve` | feedback after the edit | stops the turn once |
+| Codex | `.codex/hooks.json`, `.codex/rules/aspc.rules` | deny, or ask with Codex's own prompt | feedback after the edit | stops the turn once |
 | Z Code | `.zcode/config.json` | deny or ask | feedback after the edit | stops the turn once |
 | Cline | `.clinerules/hooks/PreToolUse`, `PostToolUse`, `TaskComplete` | cancels the tool call, or asks with `aspc approve` | feedback in the context | stops finishing the task once |
 | Antigravity | `.agents/hooks.json` (under the `aspc` key) | deny or ask | feedback added to the tool's result | continues the turn once |
-| OpenCode | `.opencode/plugins/aspc.js` | blocks the tool call, or asks with `aspc approve` | feedback added to the tool's output | sends the agent back once |
+| OpenCode | `.opencode/plugins/aspc.js`, `permissions` in `opencode.json` | blocks the tool call, or asks with OpenCode's own prompt | feedback added to the tool's output | sends the agent back once |
 
 So every tool behaves the same way: a `deny` stops the call, an `ask` waits
 for the user, feedback reaches the agent after each edit, and rule breaks
 send it back once at the end of a turn.
 
-**Asks in Codex, Cline and OpenCode.** Their hooks can't ask the user, so aspc
-refuses the call with a short code:
+**Asks in Codex and OpenCode.** Their hooks can't ask the user, so `init` also
+copies the `ask` and `deny` rules from `config` into each tool's own
+permission settings, and the tool shows its own approval prompt:
+
+- **Codex:** `.codex/rules/aspc.rules`, one `prefix_rule` per rule, with
+  `prompt` for `ask` and `forbidden` for `deny`. Codex rules cover shell
+  commands only, and only `Bash(<words>:*)` rules convert exactly. Codex loads
+  project rules once you trust the project.
+- **OpenCode:** the `permissions` list in `opencode.json` (or
+  `opencode.jsonc` if it's plain JSON), with `shell`, `edit` and `read`
+  entries. aspc's entries go last, so they win over a broad `allow` of yours,
+  and `init` replaces its own entries each time instead of adding more. Path
+  rules convert when they match at any depth (`Edit(**/*.lock)`,
+  `Read(.env)`). This is OpenCode's current permissions format; older
+  versions used a `permission` object instead.
+
+`.aspc/native.json` records which rules were copied. Run `aspc init` again
+after you change `ask` or `deny`.
+
+**Other asks.** Some asks can't go into a settings file: a `hook` that asks,
+an edit that adds an `aspc-allow` exception, `aspc baseline`, a rule the tool's
+format can't express, a chained shell command in OpenCode, and every ask in
+Cline, which has no permission settings. For those aspc refuses the call with
+a short code:
 
 ```
 aspc needs the user's OK for this: aspc config asks before `Bash(npm install:*)`
@@ -424,8 +446,11 @@ exactly the same action again. Don't run that command yourself.
 The user runs `aspc approve 75d00466` anywhere in the project, and the agent's
 next try of that exact action goes through, once, within 15 minutes. The code
 is tied to the tool, the command and the files, so it can't approve anything
-else. Agents can't approve themselves: `aspc approve` and `.aspc/approvals`
-are refused in their commands, and `.aspc/` can't be edited. Approvals are
+else. Agents can't approve themselves through their tools: `aspc approve` and
+`.aspc/approvals` are refused in their commands, and `.aspc/` can't be edited.
+An agent with full shell access could still get around this file, so the
+tools' own prompts are the stronger check, and `aspc diff` in CI is the
+backstop. Approvals are
 kept in `.aspc/approvals`, which `init` keeps out of git.
 
 **Finishing a task in Cline.** Cline finishes with the `attempt_completion`
@@ -610,7 +635,7 @@ Every command takes `--spec <file>` (default `repo.aspc`) and `--root <dir>`
 | `aspc hook <event>` | Run the `on <event>` blocks for a JSON event on stdin. The hooks `init` writes call this. `--exec-run` runs `run` commands; `--run-timeout` sets their limit in seconds. `--format` picks the reply: `claude`, `codex`, `zcode`, `cline`, `antigravity`, `opencode` or `aspc` (default `auto`, from the payload). The event `post_tool` becomes `write` or `read` by the tool that ran. |
 | `aspc mcp` | Start an MCP server with `aspc_check`, `aspc_rules` and `aspc_explain`, for harnesses without hooks. |
 | `aspc explain [keyword]` | A short entry on one keyword, or the list of keywords. |
-| `aspc approve <code>` | Approve one action that aspc asked about in Codex, Cline or OpenCode, whose hooks can't ask. The agent's next try of it goes through once, within 15 minutes. Run it yourself; agents can't. |
+| `aspc approve <code>` | Approve one action that aspc asked about where the tool can't show its own prompt (Cline, and asks that Codex's and OpenCode's settings can't express). The agent's next try of it goes through once, within 15 minutes. Run it yourself; agents can't. |
 
 `examples/github-actions-aspc.yml` runs `aspc diff` on pull requests.
 

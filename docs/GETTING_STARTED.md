@@ -146,9 +146,16 @@ Once set up, nobody has to start aspc:
 | On `git commit` | The pre-commit hook runs `aspc check`. |
 | In a pull request | `aspc diff` reports new breaks, new exceptions and spec changes (see below). |
 
-An `ask` works the same everywhere: the action waits for you. Claude Code,
-Z Code and Antigravity show their own prompt. Codex, Cline and OpenCode can't
-prompt from a hook, so the agent tells you a code instead:
+An `ask` works the same everywhere: the action waits for you, in the tool's
+own approval prompt. Claude Code, Z Code and Antigravity prompt from the hook.
+For Codex and OpenCode, `init` copies your `ask` and `deny` rules into their
+own permission settings (`.codex/rules/aspc.rules` and the `permissions` list
+in `opencode.json`), so they prompt too. Codex reads those rules once you
+trust the project.
+
+Cline has no permission settings, and a few asks can't be written into one
+(see "Other asks" in docs/LANGUAGE.md). For those the agent tells you a code
+instead:
 
 ```
 Ask the user to run `aspc approve 75d00466` in their own terminal, then try
