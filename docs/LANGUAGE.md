@@ -425,7 +425,10 @@ permission settings, and the tool shows its own approval prompt:
 - **OpenCode:** the `permissions` list in `opencode.json` (or
   `opencode.jsonc` if it's plain JSON), with `shell`, `edit` and `read`
   entries. aspc's entries go last, so they win over a broad `allow` of yours,
-  and `init` replaces its own entries each time instead of adding more. Path
+  and `init` replaces its own entries each time instead of adding more. An
+  ask is left out when you deny anything for the same action (`shell`,
+  `edit`, `read`), so it can't turn your `deny` into a prompt; aspc's hook
+  handles that ask instead. A settings file init can't read is left alone. Path
   rules convert when they match at any depth (`Edit(**/*.lock)`,
   `Read(.env)`). This is OpenCode's current permissions format; older
   versions used a `permission` object instead.

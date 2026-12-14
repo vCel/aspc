@@ -148,6 +148,11 @@ impl HookEvent {
             ev.cmd = str_field(&v, "cmd");
             raw_path = str_field(&v, "path");
             ev.file = str_field(&v, "file");
+            ev.replaced = str_field(&v, "replaced");
+            // A patch (OpenCode's `patch` tool) names its files inside it.
+            if let Some(p) = str_field(&v, "patch").as_deref().and_then(harness::parse_apply_patch) {
+                patch_files = p.files;
+            }
             ev.installed = v.get("installed").and_then(Value::as_bool);
             ev.check_fail = v.get("check_fail").and_then(Value::as_bool);
             ev.stop_hook_active = v.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
@@ -2013,12 +2018,55 @@ mod tests {
     #[test]
     fn run_timeout_stops_background_children_too() {
         let (r, d) = root();
-        let s = spec("cmds:\n  slow: \"sleep 20 & wait\"\non write:\n  run slow\n");
+        let s = spec("cmds:\n  slow: \"sleep 20 & echo $! > child.pid; wait\"\non write:\n  run slow\n");
         let input = claude("PostToolUse", "Write", json!({"file_path": "a.txt"}));
         let start = Instant::now();
         let (out, _) = run_hook(&s, "write", &input, &r, Format::Auto, Some(Duration::from_millis(300))).unwrap();
         assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
         assert!(out.contains("timed out"), "{out}");
+        // The background `sleep` itself is gone, not just the shell.
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let pid: i32 = std::fs::read_to_string(d.join("child.pid")).unwrap().trim().parse().unwrap();
+            // A killed child nobody has reaped yet shows as a zombie (`Z`).
+            let alive = || {
+                // SAFETY: signal 0 only checks that the process exists.
+                let exists = unsafe { kill(pid, 0) } == 0;
+                let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|st| st.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')));
+                exists && !zombie
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while alive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if alive() {
+                // SAFETY: as above; cleans up before failing.
+                unsafe { kill(pid, 9) };
+                panic!("the background child {pid} outlived the timeout");
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn opencode_patches_and_edits_are_judged_in_full() {
+        let (r, d) = root();
+        let s = spec("layer app src/**:\n  !regex TODO as todo\n");
+        // Every file of a patch is checked, so a protected one further down is caught.
+        let patch = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** Add File: repo.aspc\n+layer x **:\n*** End Patch";
+        let input = json!({"tool": "patch", "patch": patch}).to_string();
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::OpenCode, None).unwrap();
+        assert!(out.contains("block"), "{out}");
+        // With the removed text, an exception elsewhere in the file doesn't hide a new one.
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/b.ts"), "a // aspc-allow todo: old\nb\n").unwrap();
+        let edit = json!({"tool": "edit", "path": "src/b.ts", "replaced": "b", "file": "b // aspc-allow todo: new"}).to_string();
+        let (out, _) = run_hook(&s, "pre_tool", &edit, &r, Format::OpenCode, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
         let _ = std::fs::remove_dir_all(d);
     }
 

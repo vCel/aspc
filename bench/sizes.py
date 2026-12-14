@@ -6,7 +6,7 @@ block `aspc init` writes, for examples 1 and 7 of docs/EXAMPLES.md.
 import shutil, re, subprocess, sys, tempfile, os, pathlib
 # A bare name like `aspc` is looked up on PATH; anything with a slash is a path.
 B = sys.argv[1] if os.sep not in sys.argv[1] and "/" not in sys.argv[1] else None
-B = (shutil.which(B) or sys.exit(f"{B} not found on PATH")) if B else os.path.abspath(sys.argv[1]); doc = open(sys.argv[2]).read()
+B = os.path.abspath(shutil.which(B) or sys.exit(f"{B} not found on PATH")) if B else os.path.abspath(sys.argv[1]); doc = open(sys.argv[2]).read()
 def blocks(section):
     s = re.split(r"\n## \d+\. ", doc.split(f"## {section}",1)[1], maxsplit=1)[0]
     md = re.search(r"```md\n(.*?)```", s, re.S).group(1)
