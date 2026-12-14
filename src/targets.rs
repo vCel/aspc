@@ -80,13 +80,36 @@ fn hook_script(spec_rel: &str) -> String {
 /// found from the git root (`prefix` is the project's folder inside the repo).
 fn launcher(prefix: Option<&str>, format: &str, event: &str) -> String {
     match prefix {
-        Some(p) => format!("sh \"$(git rev-parse --show-toplevel)/{p}.aspc/hook.sh\" {format} {event}"),
+        // The folder part is quoted on its own, so a `$`, quote or space in
+        // a folder name is taken literally.
+        Some(p) => format!(
+            "sh \"$(git rev-parse --show-toplevel)\"/{} {format} {event}",
+            shell_quote(&format!("{p}.aspc/hook.sh"))
+        ),
         None => format!("sh .aspc/hook.sh {format} {event}"),
     }
 }
 
+/// Formats `.aspc/hook.sh` takes; a command is aspc's only if it ends with one
+/// of these and an event.
+const HOOK_FORMATS: [&str; 7] = ["claude", "codex", "zcode", "cline", "antigravity", "opencode", "aspc"];
+
+/// Only the shapes `launcher` writes (`sh <...>.aspc/hook.sh <format> <event>`)
+/// and older `aspc ... hook ...` commands, so someone's own `./lint.sh
+/// .aspc/hook.sh` is left alone.
 fn is_aspc_command(c: &str) -> bool {
-    c.contains(".aspc/hook.sh") || (c.starts_with("aspc ") && c.contains(" hook "))
+    let words: Vec<&str> = c.split_whitespace().collect();
+    if words.first() == Some(&"aspc") {
+        return words.contains(&"hook");
+    }
+    let n = words.len();
+    if n < 4 || words[0] != "sh" {
+        return false;
+    }
+    let script = words[1..n - 2].join(" ");
+    script.trim_end_matches(['\'', '"']).ends_with(".aspc/hook.sh")
+        && HOOK_FORMATS.contains(&words[n - 2])
+        && words[n - 1].bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 fn is_aspc_group(entry: &Value) -> bool {
@@ -296,7 +319,9 @@ export const Aspc = async ({{ client }}) => {{
       if (r.block && id) {{
         continued.add(id);
         try {{
-          await client.session.prompt({{ path: {{ id }}, body: {{ parts: [{{ type: "text", text: r.block }}] }} }});
+          const res = await client.session.prompt({{ path: {{ id }}, body: {{ parts: [{{ type: "text", text: r.block }}] }} }});
+          // The SDK can resolve with `{{ error }}` instead of throwing.
+          if (res?.error) throw new Error(`aspc: couldn't send the agent back: ${{JSON.stringify(res.error)}}`);
         }} catch (e) {{
           // Not delivered: the next idle checks again instead of skipping.
           continued.delete(id);
@@ -357,7 +382,7 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("can't read .aspc/.gitignore ({e})")),
     };
-    let missing: Vec<&str> = ["approvals", ".cline-stop"]
+    let missing: Vec<&str> = ["approvals", "approvals.lock", "approvals.*.tmp", ".cline-stop"]
         .into_iter()
         .filter(|l| !text.lines().any(|x| x.trim() == *l))
         .collect();
@@ -407,9 +432,15 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
                     }
                     let rel = format!(".clinerules/hooks/{name}");
                     let path = root.join(&rel);
-                    if fs::read_to_string(&path).is_ok_and(|t| t.contains(MARK)) {
-                        fs::remove_file(&path).map_err(|e| format!("can't remove {rel}: {e}"))?;
-                        written.push(format!("{rel} (removed)"));
+                    match fs::read_to_string(&path) {
+                        Ok(t) if t.contains(MARK) => {
+                            fs::remove_file(&path).map_err(|e| format!("can't remove {rel}: {e}"))?;
+                            written.push(format!("{rel} (removed)"));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        // Unreadable: say so rather than leave a stale hook quietly.
+                        Err(e) => return Err(format!("can't read {rel} to see whether aspc wrote it: {e}")),
                     }
                 }
             }
@@ -456,8 +487,19 @@ mod tests {
         assert_eq!(pre[0]["hooks"][0]["command"], "./lint.sh");
         assert_eq!(
             pre[1]["hooks"][0]["command"],
-            "sh \"$(git rev-parse --show-toplevel)/.aspc/hook.sh\" codex pre_tool"
+            "sh \"$(git rev-parse --show-toplevel)\"/'.aspc/hook.sh' codex pre_tool"
         );
+        for (cmd, ours) in [
+            ("sh .aspc/hook.sh codex pre_tool", true),
+            ("sh \"$(git rev-parse --show-toplevel)/sub/.aspc/hook.sh\" codex pre_tool", true),
+            ("sh \"$(git rev-parse --show-toplevel)\"/'my dir/.aspc/hook.sh' zcode turn_end", true),
+            ("aspc --spec repo.aspc hook --format codex", true),
+            ("./lint.sh .aspc/hook.sh", false),
+            ("sh check.sh .aspc/hook.sh codex", false),
+            ("sh .aspc/hook.sh codex pre_tool && ./deploy.sh", false),
+        ] {
+            assert_eq!(is_aspc_command(cmd), ours, "{cmd}");
+        }
         assert!(v["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap().ends_with("codex post_tool"));
         assert!(v["hooks"]["Stop"][0].get("matcher").is_none());
         assert_eq!(v["description"], "mine");
@@ -474,7 +516,7 @@ mod tests {
         assert!(a["aspc"]["PreToolUse"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap()
-            .contains("/app/.aspc/hook.sh\" antigravity pre_tool"));
+            .contains("/'app/.aspc/hook.sh' antigravity pre_tool"));
     }
 
     #[test]

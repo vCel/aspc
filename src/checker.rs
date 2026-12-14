@@ -1194,10 +1194,18 @@ pub fn run_diff(spec_path: &Path, root: &Path, opts: &DiffOpts) -> Result<Vec<Vi
 
     // new path -> old path, so violations in renamed files aren't counted as new.
     let mut renames: HashMap<String, String> = HashMap::new();
-    for line in git(&root, &["diff", "--name-status", "-M", "--relative", &sha, "--"])?.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() == 3 && parts[0].starts_with('R') {
-            renames.insert(parts[2].to_string(), parts[1].to_string());
+    // With `-z` each entry is `status\0path\0`, or `R…\0old\0new\0` for a rename.
+    let status = git(&root, &["diff", "--name-status", "-M", "--relative", "-z", &sha, "--"])?;
+    let mut fields = status.split('\0').filter(|f| !f.is_empty());
+    while let Some(kind) = fields.next() {
+        if kind.starts_with('R') || kind.starts_with('C') {
+            if let (Some(old), Some(new)) = (fields.next(), fields.next()) {
+                if kind.starts_with('R') {
+                    renames.insert(new.to_string(), old.to_string());
+                }
+            }
+        } else {
+            fields.next();
         }
     }
 
@@ -1242,15 +1250,13 @@ pub fn run_diff(spec_path: &Path, root: &Path, opts: &DiffOpts) -> Result<Vec<Vi
     }
 
     if !opts.allow_spec_change {
-        let mut changed: Vec<String> = git(&root, &["diff", "--name-only", "--relative", &sha, "--"])?
-            .lines()
-            .map(str::to_string)
-            .collect();
-        changed.extend(
-            git(&root, &["ls-files", "--others", "--exclude-standard"])?
-                .lines()
-                .map(str::to_string),
-        );
+        // `-z` keeps paths raw: without it git quotes non-ASCII names
+        // (`"caf\303\251/opencode.json"`) and they'd miss the protected list.
+        let split = |out: String| -> Vec<String> {
+            out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
+        };
+        let mut changed = split(git(&root, &["diff", "--name-only", "--relative", "-z", &sha, "--"])?);
+        changed.extend(split(git(&root, &["ls-files", "--others", "--exclude-standard", "-z"])?));
         changed.sort();
         changed.dedup();
         for f in changed.into_iter().filter(|f| paths::is_protected(f)) {
@@ -1432,6 +1438,31 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn diff_sees_protected_files_with_non_ascii_paths() {
+        let root = tmpdir("diff-utf8");
+        let run = |args: &[&str]| {
+            let ok = Command::new("git").args(args).current_dir(&root).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        write(&root, "repo.aspc", "layer f src/**:\n  !regex TODO\n");
+        write(&root, "src/a.txt", "ok\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "base"]);
+        write(&root, "caf\u{e9}/opencode.json", "{}\n");
+        let opts = DiffOpts { base: "HEAD".into(), spec_from_head: false, allow_spec_change: false, allow_exceptions: false };
+        let vs = run_diff(&root.join("repo.aspc"), &root, &opts).unwrap();
+        assert!(
+            vs.iter().any(|v| v.file.contains("caf\u{e9}/opencode.json") && v.rule.starts_with("protected file changed")),
+            "{:?}",
+            vs.iter().map(|v| (&v.file, &v.rule)).collect::<Vec<_>>()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
