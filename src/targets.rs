@@ -281,8 +281,19 @@ function aspc(event, payload) {{
   return out ? JSON.parse(out) : {{}};
 }}
 
+// Everything aspc needs to judge the call: the text an edit removes as well
+// as what it adds, each edit of a multi-edit, and the whole of a patch.
 function call(tool, args = {{}}) {{
-  return {{ tool, cmd: args.command, path: args.filePath ?? args.path, file: args.content ?? args.newString }};
+  const edits = Array.isArray(args.edits) ? args.edits : [];
+  const join = (key) => (edits.length ? edits.map((e) => e?.[key]).filter((s) => typeof s === "string").join("\n") : undefined);
+  return {{
+    tool,
+    cmd: args.command,
+    path: args.filePath ?? args.path ?? edits[0]?.filePath,
+    file: args.content ?? args.newString ?? join("newString"),
+    replaced: args.oldString ?? join("oldString"),
+    patch: args.patchText ?? args.patch,
+  }};
 }}
 
 export const Aspc = async ({{ client }}) => {{

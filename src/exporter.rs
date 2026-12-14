@@ -305,7 +305,7 @@ pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>
         let block = format!(
             r#"{BEGIN_SH}
 if [ "$ASPC_ARCHITECT" != "1" ]; then
-  if git diff --cached --name-only | grep -E '(\.aspc$|(^|/)\.aspc/|(^|/)\.claude/|(^|/)\.codex/|(^|/)\.zcode/|(^|/)zcode\.json$|(^|/)\.clinerules/hooks/|(^|/)\.agents/hooks\.json$|(^|/)\.opencode/plugins/|(^|/)opencode\.jsonc?$)' >/dev/null 2>&1; then
+  if git diff --cached --name-only -z | tr '\\0' '\\n' | grep -E '(\.aspc$|(^|/)\.aspc/|(^|/)\.claude/|(^|/)\.codex/|(^|/)\.zcode/|(^|/)zcode\.json$|(^|/)\.clinerules/hooks/|(^|/)\.agents/hooks\.json$|(^|/)\.opencode/plugins/|(^|/)opencode\.jsonc?$)' >/dev/null 2>&1; then
     echo "error: specs, .aspc/ and coding tools' hook settings are read-only for agents; a human re-runs with ASPC_ARCHITECT=1" >&2
     exit 3
   fi
