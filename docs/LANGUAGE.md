@@ -436,9 +436,12 @@ permission settings, and the tool shows its own approval prompt:
   of yours that is exactly the same as one aspc wrote is taken for aspc's and
   replaced on the next `init`, so give your own a different resource. A
   `prefix *` shell rule also gets an entry for the bare command, and a path
-  rule with no folder gets one for the file at the root. If any agent in the
-  config has its own rules that could allow the action, the hook keeps the ask
-  with `aspc approve`, since it can't tell which agent is running. The hook
+  rule with no folder gets one for the file at the root. If any agent could
+  have its own rules that allow the action (under `agent` or `agents` in the
+  project's or your global config, or a Markdown agent in an `agent/` or
+  `agents/` folder that sets permissions), or a config can't be read, the hook
+  keeps the ask with `aspc approve`, since it can't tell which agent is
+  running. The hook
   hands an ask to OpenCode or Codex only while their settings still hold it,
   with nothing of yours after it; otherwise `aspc approve` is used. A settings
   file init can't read is left alone, and what aspc wrote there stays
