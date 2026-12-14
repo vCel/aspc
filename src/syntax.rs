@@ -326,8 +326,7 @@ fn literal(s: &Source, n: Node) -> Option<String> {
 fn first_arg(n: Node) -> Option<Node> {
     let args = n.child_by_field_name("arguments")?;
     let mut c = args.walk();
-    let first = args.named_children(&mut c).find(|a| a.kind() != "comment");
-    first
+    args.named_children(&mut c).find(|a| a.kind() != "comment")
 }
 
 fn js_imports(s: &Source, root: Node) -> Vec<ImportRef> {
@@ -336,11 +335,10 @@ fn js_imports(s: &Source, root: Node) -> Vec<ImportRef> {
         // import x from "a"; import "a"; import type { T } from "a"
         // export { x } from "a"; export * from "a"
         "import_statement" | "export_statement" | "import_require_clause" => {
-            if let Some(src) = n.child_by_field_name("source") {
-                if let Some(v) = literal(s, src) {
+            if let Some(src) = n.child_by_field_name("source")
+                && let Some(v) = literal(s, src) {
                     out.push(ImportRef::new(line_of(src), v, ImportKind::Import));
                 }
-            }
         }
         // import("a"), require("a")
         "call_expression" => {
@@ -531,21 +529,18 @@ fn is_path(p: &str) -> bool {
 impl AstPat {
     pub fn new(p: &str) -> AstPat {
         let p = p.trim();
-        if let Some(tag) = p.strip_prefix('<') {
-            if is_path(tag) && !tag.contains("::") {
+        if let Some(tag) = p.strip_prefix('<')
+            && is_path(tag) && !tag.contains("::") {
                 return AstPat::Tag(tag.to_string());
             }
-        }
-        if let Some(f) = p.strip_suffix('(') {
-            if is_path(f) {
+        if let Some(f) = p.strip_suffix('(')
+            && is_path(f) {
                 return AstPat::Call(f.to_string());
             }
-        }
-        if let Some(m) = p.strip_suffix('!') {
-            if is_path(m) && !m.contains('.') {
+        if let Some(m) = p.strip_suffix('!')
+            && is_path(m) && !m.contains('.') {
                 return AstPat::Macro(m.to_string());
             }
-        }
         if is_path(p) {
             return AstPat::Name(p.to_string());
         }

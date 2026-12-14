@@ -495,8 +495,8 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
             }
         }
     }
-    if tool == "Bash" {
-        if let Some(cmd) = ev.cmd.as_deref() {
+    if tool == "Bash"
+        && let Some(cmd) = ev.cmd.as_deref() {
             // Only the user approves; an agent approving itself isn't approval.
             if runs_aspc_approve(cmd) || cmd.contains(".aspc/approvals") {
                 verdict.deny("only the user approves aspc asks, by running `aspc approve` in their own terminal");
@@ -528,7 +528,6 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
                 verdict.ask("`aspc baseline` accepts every current rule break; a human decides that");
             }
         }
-    }
 }
 
 /// Does this shell command run `aspc ... approve`? Looks at each simple
@@ -881,13 +880,12 @@ impl<'a> Eval<'a> {
             if let Some(val) = a.strip_prefix("return ") {
                 return Flow::Return(Some(self.value(val.trim(), f)));
             }
-            if let Some((callee, raw_arg)) = parse_rule_call(a) {
-                if self.spec.rules.contains_key(&callee) {
+            if let Some((callee, raw_arg)) = parse_rule_call(a)
+                && self.spec.rules.contains_key(&callee) {
                     let arg = self.arg_expr(&raw_arg, f);
                     let _ = self.call_rule(&callee, &arg, f);
                     continue;
                 }
-            }
             self.apply(a, f);
         }
         Flow::Continue
@@ -1027,14 +1025,13 @@ impl<'a> Eval<'a> {
                     let frame = Frame { param: None, arg: String::new(), scope: saved_scope.clone(), path: f.path.clone() };
                     let _ = self.stmts(&block.stmts, &frame);
                 }
-                if self.ev.event == "write" {
-                    if let Some(p) = self.ev.path.clone().filter(|p| !p.starts_with('/')) {
+                if self.ev.event == "write"
+                    && let Some(p) = self.ev.path.clone().filter(|p| !p.starts_with('/')) {
                         match run_check_paths(sub, &self.root.given, &[p]) {
                             Ok(vs) => self.v.violations.extend(vs.iter().map(|v| v.render())),
                             Err(e) => self.v.errors.push(format!("load {rel}: {e}")),
                         }
                     }
-                }
             }
         }
     }
@@ -1061,13 +1058,12 @@ impl<'a> Eval<'a> {
     }
 
     fn fallback(&mut self, fb: &str, f: &Frame) {
-        if let Some((callee, raw_arg)) = parse_rule_call(fb) {
-            if self.spec.rules.contains_key(&callee) {
+        if let Some((callee, raw_arg)) = parse_rule_call(fb)
+            && self.spec.rules.contains_key(&callee) {
                 let arg = self.arg_expr(&raw_arg, f);
                 let _ = self.call_rule(&callee, &arg, f);
                 return;
             }
-        }
         self.apply(fb, f);
     }
 
@@ -1300,12 +1296,11 @@ impl<'a> Eval<'a> {
     /// A value: a rule call, the parameter, a field, `violations`, or a literal.
     fn value(&mut self, token: &str, f: &Frame) -> String {
         let token = token.trim();
-        if let Some((callee, raw_arg)) = parse_rule_call(token) {
-            if self.spec.rules.contains_key(&callee) {
+        if let Some((callee, raw_arg)) = parse_rule_call(token)
+            && self.spec.rules.contains_key(&callee) {
                 let arg = self.arg_expr(&raw_arg, f);
                 return self.call_rule(&callee, &arg, f).unwrap_or_default();
             }
-        }
         if f.param.as_deref() == Some(token) {
             return f.arg.clone();
         }
@@ -1357,7 +1352,7 @@ fn kill_tree(child: &mut std::process::Child) {
         // The command leads its own process group (see `exec_runs`), so a
         // negative pid kills it and everything it started. Called directly,
         // not through a `kill` program that might not be on PATH.
-        extern "C" {
+        unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         if let Ok(pid) = i32::try_from(child.id()) {
@@ -1671,11 +1666,10 @@ pub fn run_hook(
         let pre = HookEvent { event: "pre_tool".into(), stop_hook_active: false, ..ev.clone() };
         let mut v = decide(spec, &pre, root, fmt);
         if v.blocks() || v.decision == "ask" {
-            if let Some(timeout) = exec_run {
-                if v.decision != "deny" {
+            if let Some(timeout) = exec_run
+                && v.decision != "deny" {
                     exec_runs(&mut v, &root.given, timeout);
                 }
-            }
             return Ok(render(&v, &pre, format));
         }
         before = Some(v);
@@ -1684,15 +1678,14 @@ pub fn run_hook(
     if let Some(v) = before {
         verdict.merge(v);
     }
-    if let Some(timeout) = exec_run {
-        if !verdict.decision.eq("deny") {
+    if let Some(timeout) = exec_run
+        && !verdict.decision.eq("deny") {
             exec_runs(&mut verdict, &root.given, timeout);
         }
-    }
     // Cline: block finishing a task once in a row, as Stop does elsewhere.
     // After the `run` commands, so a failing one counts too.
-    if finishing {
-        if let Err(e) = harness::cline_mark_stop(&root.given, &ev, verdict.blocks()) {
+    if finishing
+        && let Err(e) = harness::cline_mark_stop(&root.given, &ev, verdict.blocks()) {
             // Without the marker every finish would be sent back, forever.
             let mut open: Vec<String> =
                 verdict.violations.drain(..).chain(verdict.errors.drain(..)).chain(verdict.reasons.drain(..)).collect();
@@ -1703,7 +1696,6 @@ pub fn run_hook(
                 verdict.inject.push(format!("aspc couldn't hold this finish, but these are still open:\n{}", open.join("\n")));
             }
         }
-    }
     Ok(render(&verdict, &ev, format))
 }
 
@@ -2220,7 +2212,7 @@ mod tests {
         // The background `sleep` itself is gone, not just the shell.
         #[cfg(unix)]
         {
-            extern "C" {
+            unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
             let pid: i32 = std::fs::read_to_string(d.join("child.pid")).unwrap().trim().parse().unwrap();
