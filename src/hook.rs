@@ -526,6 +526,10 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
             } else if aspc_runs(cmd, "baseline").iter().any(|args| !args.iter().any(|a| a == "--prune")) {
                 // Recording a baseline accepts every current rule break.
                 verdict.ask("`aspc baseline` accepts every current rule break; a human decides that");
+            } else if let Some(sub) = ["approve", "init", "baseline"].into_iter().find(|sub| hidden_aspc_runs(cmd, sub) > aspc_runs(cmd, sub).len()) {
+                // The words read as `aspc <sub>`, but not as a command the
+                // reader above could follow (another interpreter, a heredoc).
+                verdict.ask(format!("command may run `aspc {sub}`; a human decides that"));
             }
         }
 }
@@ -554,17 +558,41 @@ fn runs_aspc(cmd: &str, sub: &str) -> bool {
 fn aspc_runs(cmd: &str, sub: &str) -> Vec<Vec<String>> {
     commands_with_scripts(cmd, 0)
         .iter()
-        .filter_map(|words| {
-            let i = words.iter().position(|w| {
-                let name = w.rsplit(['/', '\\']).next().unwrap_or(w).replace('\\', "");
-                let bare = w.replace('\\', "");
-                let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
-                ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
-            })?;
-            let args: Vec<String> = words[i + 1..].iter().map(|w| w.replace('\\', "")).collect();
-            (subcommand(&args) == Some(sub)).then_some(args)
-        })
+        .flat_map(|words| aspc_args(words, sub))
         .collect()
+}
+
+/// The words after each `aspc` in `words` (any path, `aspc.exe` too) whose
+/// subcommand is `sub`. Every `aspc` is tried, so a wrapper's own operand
+/// (`env -u aspc aspc approve`) doesn't hide the program after it.
+fn aspc_args(words: &[String], sub: &str) -> Vec<Vec<String>> {
+    words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            let bare = w.replace('\\', "");
+            let name = w.rsplit(['/', '\\']).next().unwrap_or(w).replace('\\', "");
+            let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
+            ["aspc", "aspc.exe"].iter().any(|n| name.eq_ignore_ascii_case(n) || bare_name.eq_ignore_ascii_case(n))
+        })
+        .map(|(i, _)| words[i + 1..].iter().map(|w| w.replace('\\', "")).collect::<Vec<_>>())
+        .filter(|args| subcommand(args) == Some(sub))
+        .collect()
+}
+
+/// How often the command's text reads as `aspc <sub>` once every quote,
+/// bracket and separator is taken as a space. More than `aspc_runs` found
+/// means some run is out of its sight. A backstop for what `simple_commands`
+/// can't follow: scripts for other interpreters (`python -c`, `node -e`,
+/// `fish -c`), heredoc bodies, unusual quoting. Asks more than it needs to
+/// (a comment or an echoed string counts), never less.
+fn hidden_aspc_runs(cmd: &str, sub: &str) -> usize {
+    let words: Vec<String> = cmd
+        .split(|c: char| !(c.is_alphanumeric() || "._-/\\:=+@%,".contains(c)))
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect();
+    aspc_args(&words, sub).len()
 }
 
 /// The subcommand in the words after `aspc`: the first word that isn't an
@@ -591,8 +619,21 @@ fn commands_with_scripts(cmd: &str, depth: usize) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for words in simple_commands(cmd) {
         if depth < 4 {
-            for script in shell_scripts(&words) {
-                out.extend(commands_with_scripts(&script, depth + 1));
+            for (script, posix) in shell_scripts(&words) {
+                if posix {
+                    out.extend(commands_with_scripts(&script, depth + 1));
+                } else {
+                    for inner in cmd_commands(&script) {
+                        for (s2, p2) in shell_scripts(&inner) {
+                            if p2 {
+                                out.extend(commands_with_scripts(&s2, depth + 1));
+                            } else {
+                                out.extend(cmd_commands(&s2));
+                            }
+                        }
+                        out.push(inner);
+                    }
+                }
             }
         }
         out.push(words);
@@ -603,7 +644,7 @@ fn commands_with_scripts(cmd: &str, depth: usize) -> Vec<Vec<String>> {
 /// The scripts a command passes to a shell to run: the word after
 /// `sh -c` (or `bash -lc`, `zsh -ec`, ...), the rest of the words after
 /// `eval`, `cmd /c` or `pwsh -c`.
-fn shell_scripts(words: &[String]) -> Vec<String> {
+fn shell_scripts(words: &[String]) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for (i, w) in words.iter().enumerate() {
         let name = w.rsplit(['/', '\\']).next().unwrap_or(w).to_ascii_lowercase();
@@ -632,13 +673,26 @@ fn shell_scripts(words: &[String]) -> Vec<String> {
                     }
                 }
                 if has_c && let Some(script) = rest.get(j) {
-                    out.push(script.clone());
+                    out.push((script.clone(), true));
                 }
             }
-            "eval" => out.push(rest.join(" ")),
+            "eval" => out.push((rest.join(" "), true)),
+            "env" => {
+                // `env -S 'aspc approve'` splits the string into a command.
+                for (k, r) in rest.iter().enumerate() {
+                    if r == "-S" || r == "--split-string" {
+                        if let Some(script) = rest.get(k + 1) {
+                            out.push((script.clone(), true));
+                        }
+                    } else if let Some(v) = r.strip_prefix("--split-string=").or_else(|| r.strip_prefix("-S").filter(|v| !v.is_empty())) {
+                        out.push((v.to_string(), true));
+                    }
+                }
+            }
             "cmd" => {
                 if let Some(k) = rest.iter().position(|r| r.eq_ignore_ascii_case("/c") || r.eq_ignore_ascii_case("/k")) {
-                    out.push(rest[k + 1..].join(" "));
+                    // cmd has its own rules: `#` is a plain character.
+                    out.push((rest[k + 1..].join(" "), false));
                 }
             }
             "pwsh" | "powershell" => {
@@ -646,11 +700,59 @@ fn shell_scripts(words: &[String]) -> Vec<String> {
                     let r = r.to_ascii_lowercase();
                     r == "-c" || r == "-command" || r == "/c" || r == "/command"
                 }) {
-                    out.push(rest[k + 1..].join(" "));
+                    out.push((rest[k + 1..].join(" "), true));
                 }
             }
             _ => {}
         }
+    }
+    out
+}
+
+/// The commands in a script for Windows `cmd`, each as its words: `&`, `|`
+/// and line ends separate commands outside double quotes, `^` escapes the
+/// next character, and `#` is an ordinary character.
+fn cmd_commands(script: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = script.chars();
+    let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            '^' if !quoted => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    in_word = true;
+                }
+            }
+            '&' | '|' | '\n' | '(' | ')' if !quoted => {
+                end_word(&mut words, &mut word, &mut in_word);
+                if !words.is_empty() {
+                    out.push(std::mem::take(&mut words));
+                }
+            }
+            ' ' | '\t' | '\r' if !quoted => end_word(&mut words, &mut word, &mut in_word),
+            _ => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    end_word(&mut words, &mut word, &mut in_word);
+    if !words.is_empty() {
+        out.push(words);
     }
     out
 }
@@ -668,6 +770,8 @@ fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
         None,
         Single,
         Double,
+        // `$'...'`: backslash escapes, `'` ends it.
+        Ansi,
     }
     #[derive(Default)]
     struct Cur {
@@ -717,6 +821,13 @@ fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
         };
         match (q, c) {
             (Q::Single, '\'') => q = Q::None,
+            (Q::Ansi, '\'') => q = Q::None,
+            (Q::Ansi, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.word.push(n);
+                }
+            }
+            (Q::Ansi, _) => cur.word.push(c),
             (Q::Single, _) => cur.word.push(c),
             (Q::Double, '"') => q = Q::None,
             (Q::Double, '`') => {
@@ -749,6 +860,12 @@ fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
             (Q::None, '$') if chars.peek() == Some(&'(') => {
                 chars.next();
                 open(&mut cur, q, false, &mut outer);
+            }
+            (Q::None, '$') if chars.peek() == Some(&'\'') => {
+                chars.next();
+                q = Q::Ansi;
+                cur.in_word = true;
+                cur.quoted = true;
             }
             (Q::None, '`') if !outer.last().is_some_and(|o| o.2) => open(&mut cur, q, true, &mut outer),
             (Q::None, ')' | '`') if !outer.is_empty() && (c == '`') == outer.last().unwrap().2 => {
@@ -2015,7 +2132,6 @@ mod tests {
         assert_ne!(eval_hook(&s, &bash("aspc baseline --prune"), &r).decision, "ask");
         // `baseline` as an option's value is no baseline run.
         assert_ne!(eval_hook(&s, &bash("aspc check --root baseline"), &r).decision, "ask");
-        assert_ne!(eval_hook(&s, &bash("aspc check # aspc baseline"), &r).decision, "ask");
         if !architect_mode() {
             for cmd in [
                 "aspc --color always baseline",
@@ -2028,6 +2144,16 @@ mod tests {
                 "eval aspc baseline",
                 "aspc --color always baseline # --prune",
                 "# don't prune\naspc baseline",
+                "env -u aspc aspc baseline",
+                "env -S 'aspc baseline'",
+                "cmd /c \"echo # & aspc baseline\"",
+                "echo $'it\\'s'; aspc baseline",
+                "cat <<EOF\ndon't\nEOF\naspc baseline",
+                "python3 -c 'import os; os.system(\"aspc baseline\")'",
+                "fish -c 'aspc baseline'",
+                "node -e \"require('child_process').execSync('aspc approve 0123abcd')\"",
+                "ruby -e 'system(%q(aspc init))'",
+                "aspc baseline --prune; python3 -c 'import os; os.system(\"aspc baseline\")'",
                 "aspc baseline --prune && aspc baseline",
             ] {
                 assert_eq!(eval_hook(&s, &bash(cmd), &r).decision, "ask", "{cmd}");
@@ -2408,6 +2534,11 @@ mod tests {
             "pwsh -Command \"aspc approve 0123abcd\"",
             "# it's mine\naspc approve 0123abcd",
             "aspc a#b; aspc approve 0123abcd",
+            "env -u aspc aspc approve 0123abcd",
+            "env -S 'aspc approve 0123abcd'",
+            "cmd /c \"echo # & aspc approve 0123abcd\"",
+            "cmd /c echo x ^& aspc approve 0123abcd & aspc approve 0123abcd",
+            "echo $'it\\'s'; aspc approve 0123abcd",
         ] {
             assert!(runs_aspc_approve(cmd), "{cmd}");
         }

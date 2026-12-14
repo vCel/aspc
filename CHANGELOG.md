@@ -17,6 +17,10 @@
   `cmd /c` or `pwsh -c`, and count only the subcommand itself, so
   `aspc check --root baseline` no longer asks. Shell comments are skipped,
   so `# --prune` or a quote in a comment no longer changes what they see.
+  `env -u aspc aspc ...`, `env -S`, `$'...'` quoting and `cmd /c` scripts
+  (where `#` is plain text) are read too. As a backstop, a command whose
+  text reads as `aspc approve`, `init` or `baseline` in a way the reader
+  can't follow (a `python -c` or `node -e` script, a heredoc) asks.
 - Rust edition 2024 (was 2021). Building aspc now needs Rust 1.90 or
   newer, set as `rust-version` in `Cargo.toml`.
 - Before handing an ask to Codex's or OpenCode's own prompt, aspc checks that

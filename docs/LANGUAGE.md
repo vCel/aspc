@@ -494,7 +494,9 @@ replaces in each, and the task, so an edit with other content needs its own
 approval. Agents can't approve themselves through their tools: commands that
 run `aspc ... approve` (with any spacing, quoting or options, also inside a
 script passed to `sh -c`, `eval`, `cmd /c` or `pwsh -c`) and `.aspc/approvals` are
-refused, and `.aspc/` can't be edited. A command that builds those words at
+refused, and `.aspc/` can't be edited. A command whose text still reads as
+`aspc approve`, `init` or `baseline` in a form aspc can't follow, such as a
+`python -c` script, is asked about, even if it only prints those words. A command that builds those words at
 run time can still hide them, and an agent with full shell access could get
 around this file, so the
 tools' own prompts are the stronger check, and `aspc diff` in CI is the
