@@ -1012,6 +1012,13 @@ fn parse_config_entry(
                 cfg.targets.push(t);
             }
         }
+        "native_asks" => {
+            let mode = unquote(val);
+            match mode.as_str() {
+                "on" | "off" => cfg.native_asks = Some(mode),
+                _ => return Err(format!("{source}:{line_no}: `native_asks` must be `on` or `off`")),
+            }
+        }
         "missing_skill" => {
             let mode = unquote(val);
             match mode.as_str() {
@@ -1655,6 +1662,9 @@ mod tests {
         assert_eq!(s.config.missing_skill.as_deref(), Some("warn"));
         validate_spec(&s).unwrap();
         assert!(parse_spec("config:\n  missing_skill: maybe\n", "repo.aspc").is_err());
+        let s = parse_spec("config:\n  native_asks: off\n", "repo.aspc").unwrap();
+        assert_eq!(s.config.native_asks.as_deref(), Some("off"));
+        assert!(parse_spec("config:\n  native_asks: both\n", "repo.aspc").is_err());
     }
 
     #[test]

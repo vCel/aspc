@@ -249,6 +249,27 @@ pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>
         let text = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())? + "\n";
         fs::write(&settings_path, text).map_err(|e| e.to_string())?;
         written.push(".claude/settings.json".into());
+    } else if claude_dir.join("settings.json").exists() {
+        // Claude Code is no longer a target: aspc's hooks come out of its
+        // settings. Permissions stay, since they merge with the user's own.
+        let settings_path = claude_dir.join("settings.json");
+        let parsed = fs::read_to_string(&settings_path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if let Some(mut v) = parsed {
+            let before = v.clone();
+            if let Some(hooks) = v.get_mut("hooks").and_then(Value::as_object_mut) {
+                for list in hooks.values_mut() {
+                    if let Some(arr) = list.as_array_mut() {
+                        arr.retain(|e| !is_aspc_hook(e));
+                    }
+                }
+                hooks.retain(|_, v| v.as_array().is_none_or(|a| !a.is_empty()));
+            }
+            if v != before {
+                let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
+                fs::write(&settings_path, text).map_err(|e| e.to_string())?;
+                written.push(".claude/settings.json (aspc's hooks removed)".into());
+            }
+        }
     }
 
     // 1b. Other coding tools' hook settings (`targets:`)

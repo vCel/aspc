@@ -142,7 +142,8 @@ fn glob_match(pat: &str, s: &str) -> bool {
 }
 
 /// Merges aspc's entries into an OpenCode config: drops the ones aspc wrote
-/// last time (`previous`), keeps the user's, appends the new ones last.
+/// last time (`previous`, one copy each), keeps the user's, appends the new
+/// ones last.
 pub fn merge_opencode(existing: Value, previous: &[Value], new: &[Value]) -> Result<Value, String> {
     let mut obj = match existing {
         Value::Object(m) => m,
@@ -154,7 +155,13 @@ pub fn merge_opencode(existing: Value, previous: &[Value], new: &[Value]) -> Res
         None | Some(Value::Null) => Vec::new(),
         Some(_) => return Err("`permissions` in the OpenCode config must be a list".into()),
     };
-    list.retain(|e| !previous.contains(e));
+    // Take out one copy of each entry aspc wrote, from the end, where aspc
+    // put them. An entry the user wrote that happens to be the same stays.
+    for p in previous.iter().rev() {
+        if let Some(i) = list.iter().rposition(|e| e == p) {
+            list.remove(i);
+        }
+    }
     list.extend(new.iter().cloned());
     obj.insert("permissions".into(), Value::Array(list));
     Ok(Value::Object(obj))
@@ -191,38 +198,44 @@ pub fn write_native(
     let prev = read_record(root);
     let mut rec = Map::new();
 
-    if codex {
-        let path = root.join(CODEX_RULES);
-        // Only a missing file counts as free to write; one init can't read
-        // may hold rules someone else wrote.
-        match fs::read_to_string(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("warning: can't read {CODEX_RULES} ({e}); init left it alone");
-            }
-            Ok(t) if !t.contains(mark) => {
-                eprintln!("warning: {CODEX_RULES} exists and isn't aspc's; init left it alone");
-            }
-            _ => {
-                fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-                fs::write(&path, codex_rules_text(mark, &pairs)).map_err(|e| e.to_string())?;
-                written.push(CODEX_RULES.to_string());
-                let covered: Vec<Value> =
-                    asks.iter().filter(|r| codex_pattern(r).is_some()).map(|r| json!(r)).collect();
-                rec.insert("codex".into(), Value::Array(covered));
-            }
+    let path = root.join(CODEX_RULES);
+    let ours = match fs::read_to_string(&path) {
+        Ok(t) => Some(t.contains(mark)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if codex => return Err(format!("can't read {CODEX_RULES} ({e}); init won't overwrite it")),
+        Err(e) => {
+            eprintln!("warning: can't read {CODEX_RULES} ({e}); init left it alone");
+            Some(false)
         }
+    };
+    if codex {
+        if ours != Some(false) {
+            fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            fs::write(&path, codex_rules_text(mark, &pairs)).map_err(|e| e.to_string())?;
+            written.push(CODEX_RULES.to_string());
+            let covered: Vec<Value> =
+                asks.iter().filter(|r| codex_pattern(r).is_some()).map(|r| json!(r)).collect();
+            rec.insert("codex".into(), Value::Array(covered));
+        } else {
+            eprintln!("warning: {CODEX_RULES} exists and isn't aspc's; init left it alone");
+        }
+    } else if ours == Some(true) {
+        // Codex is no longer a target: its rules go with it.
+        fs::remove_file(&path).map_err(|e| format!("can't remove {CODEX_RULES}: {e}"))?;
+        written.push(format!("{CODEX_RULES} (removed)"));
     }
 
-    if opencode {
+    let previous = record_list(&prev, "opencode_entries");
+    if opencode || !previous.is_empty() {
         let rel = if root.join("opencode.jsonc").exists() { "opencode.jsonc" } else { "opencode.json" };
         let path = root.join(rel);
         let existing = match fs::read_to_string(&path) {
             Ok(t) if t.trim().is_empty() => Ok(Value::Null),
-            Ok(t) => serde_json::from_str::<Value>(&t).map_err(|_| None),
+            Ok(t) => serde_json::from_str::<Value>(&t).map_err(|_| ()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-            Err(e) => Err(Some(e.to_string())),
+            Err(e) if opencode => return Err(format!("can't read {rel} ({e}); init won't overwrite it")),
+            Err(_) => Err(()),
         };
-        let previous = record_list(&prev, "opencode_entries");
         // aspc's entries go last, and the last match wins, so an ask could
         // turn the user's own deny into a prompt. An ask for an action the
         // user denies something for stays with aspc's hook instead.
@@ -239,33 +252,45 @@ pub fn write_native(
         let native_ask = |r: &str| {
             opencode_entry(r).is_some_and(|(action, _)| !user_denies.iter().any(|a| glob_match(a, action)))
         };
-        let new: Vec<Value> = pairs
-            .iter()
-            .filter(|(r, d)| *d == "deny" || native_ask(r))
-            .flat_map(|(r, d)| opencode_values(r, d))
-            .collect();
+        let new: Vec<Value> = if opencode {
+            pairs
+                .iter()
+                .filter(|(r, d)| *d == "deny" || native_ask(r))
+                .flat_map(|(r, d)| opencode_values(r, d))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let absent = !path.exists();
         match existing.map(|v| merge_opencode(v, &previous, &new)) {
+            // OpenCode retired and no config left: nothing to take out.
+            Ok(Ok(_)) if !opencode && absent => {}
             Ok(Ok(merged)) => {
                 let text = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())? + "\n";
                 fs::write(&path, text).map_err(|e| e.to_string())?;
-                written.push(rel.to_string());
-                let covered: Vec<Value> = asks.iter().filter(|r| native_ask(r)).map(|r| json!(r)).collect();
-                rec.insert("opencode".into(), Value::Array(covered));
-                rec.insert("opencode_entries".into(), Value::Array(new));
+                if opencode {
+                    written.push(rel.to_string());
+                    let covered: Vec<Value> = asks.iter().filter(|r| native_ask(r)).map(|r| json!(r)).collect();
+                    rec.insert("opencode".into(), Value::Array(covered));
+                    rec.insert("opencode_entries".into(), Value::Array(new));
+                } else {
+                    written.push(format!("{rel} (aspc's permissions removed)"));
+                }
             }
             failed => {
                 match failed {
                     Ok(Err(e)) => eprintln!("warning: {rel}: {e}; init left it alone"),
-                    Err(Some(e)) => eprintln!(
-                        "warning: can't read {rel} ({e}), so init left it alone; asks in OpenCode will use `aspc approve` instead"
-                    ),
-                    _ => eprintln!(
+                    _ if opencode => eprintln!(
                         "warning: {rel} has comments or isn't plain JSON, so init can't add aspc's permissions; \
                          asks in OpenCode will use `aspc approve` instead"
                     ),
+                    _ => eprintln!(
+                        "warning: {rel} has comments or isn't plain JSON, so init can't take out the \
+                         permissions aspc added earlier; remove them by hand"
+                    ),
                 }
-                // The file still holds what aspc wrote last time; keep that
-                // so a later init can take it out. No ask counts as covered.
+                // Keep track of what aspc added earlier, so a later init can
+                // still take it out.
                 if !previous.is_empty() {
                     rec.insert("opencode_entries".into(), Value::Array(previous));
                 }
@@ -275,7 +300,9 @@ pub fn write_native(
 
     let path = root.join(RECORD);
     if rec.is_empty() {
-        let _ = fs::remove_file(&path);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("can't remove {RECORD}: {e}"))?;
+        }
     } else {
         fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(&Value::Object(rec)).map_err(|e| e.to_string())? + "\n";
@@ -445,11 +472,19 @@ pub fn covers(root: &Path, tool: &str, rule: &str) -> bool {
                 && wanted.iter().all(|w| {
                     list.iter()
                         .rposition(|e| e == w)
-                        .is_some_and(|i| list[i + 1..].iter().all(|later| ours.contains(later)))
+                        .is_some_and(|i| list[i + 1..].iter().all(|e| ours.contains(e) || cannot_allow(e, w)))
                 })
         }
         _ => false,
     }
+}
+
+/// An entry after aspc's ask that can't let the call through: it's for
+/// another action, or it asks or denies too.
+fn cannot_allow(e: &Value, want: &Value) -> bool {
+    let action = e.get("action").and_then(Value::as_str).unwrap_or("*");
+    let effect = e.get("effect").and_then(Value::as_str).unwrap_or("");
+    !glob_match(action, want["action"].as_str().unwrap_or("")) || effect == "ask" || effect == "deny"
 }
 
 #[cfg(test)]
@@ -501,7 +536,8 @@ mod tests {
         }
         // Root can read anything; the check only means something otherwise.
         if fs::read_to_string(dir.join(CODEX_RULES)).is_err() {
-            write_native(&dir, "MARK", &["Bash".to_string()], &[], true, true).unwrap();
+            // Either a warning or an error is fine; what matters is that nothing is overwritten.
+            let _ = write_native(&dir, "MARK", &["Bash".to_string()], &[], true, true);
             for f in [CODEX_RULES, "opencode.json"] {
                 fs::set_permissions(dir.join(f), fs::Permissions::from_mode(0o600)).unwrap();
             }
@@ -658,6 +694,57 @@ mod tests {
         let merged = merge_opencode(cfg, std::slice::from_ref(&old), std::slice::from_ref(&new)).unwrap();
         assert_eq!(merged["model"], "x");
         assert_eq!(merged["permissions"], json!([user, new]));
+    }
+
+    #[test]
+    fn merge_takes_out_one_copy_of_each_aspc_entry() {
+        let same = json!({ "action": "shell", "resource": "npm install *", "effect": "ask" });
+        // The user wrote the same entry aspc writes; aspc's copy is the last one.
+        let cfg = json!({ "permissions": [same, same] });
+        let merged = merge_opencode(cfg, std::slice::from_ref(&same), &[]).unwrap();
+        assert_eq!(merged["permissions"], json!([same]));
+    }
+
+    #[test]
+    fn dropped_tools_lose_aspcs_rules() {
+        let dir = std::env::temp_dir().join(format!("aspc-native-drop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let user = json!({ "action": "shell", "resource": "*", "effect": "allow" });
+        fs::write(dir.join("opencode.json"), json!({ "permissions": [user] }).to_string()).unwrap();
+        let asks = vec!["Bash(npm install:*)".to_string()];
+        write_native(&dir, "MARK", &asks, &[], true, true).unwrap();
+        assert!(dir.join(CODEX_RULES).exists());
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        assert!(!dir.join(CODEX_RULES).exists());
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(cfg["permissions"], json!([user]));
+        assert!(!dir.join(RECORD).exists());
+        // A Codex rules file someone else wrote is never removed.
+        fs::write(dir.join(CODEX_RULES), "prefix_rule(pattern = [\"ls\"])\n").unwrap();
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        assert!(dir.join(CODEX_RULES).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ownership_survives_a_config_init_cant_parse() {
+        let dir = std::env::temp_dir().join(format!("aspc-native-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asks = vec!["Bash(npm install:*)".to_string()];
+        write_native(&dir, "MARK", &asks, &[], false, true).unwrap();
+        let good = fs::read_to_string(dir.join("opencode.json")).unwrap();
+        // Someone adds a comment; init can't edit the file, but still knows
+        // which entries are aspc's for when the file is plain JSON again.
+        fs::write(dir.join("opencode.json"), format!("// mine\n{good}")).unwrap();
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        assert!(!record_list(&read_record(&dir), "opencode_entries").is_empty());
+        fs::write(dir.join("opencode.json"), &good).unwrap();
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(cfg["permissions"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

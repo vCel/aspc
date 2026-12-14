@@ -428,13 +428,107 @@ fn write_owned(root: &Path, rel: &str, text: &str, exec: bool, written: &mut Vec
     Ok(())
 }
 
-/// Sets up every target other than Claude Code (which `init_repo` does itself).
+/// Applies `edit` to a JSON settings file that exists, writing it back only
+/// when something changed. For taking aspc's hooks out of a tool that is no
+/// longer a target.
+fn retire_json(
+    root: &Path,
+    rel: &str,
+    written: &mut Vec<String>,
+    edit: impl FnOnce(Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    let path = root.join(rel);
+    if !path.exists() {
+        return Ok(());
+    }
+    // A file init can't read was never aspc's to fix: leave it and say so.
+    let before = match read_json(&path, rel) {
+        Ok(v) if v.is_null() => return Ok(()),
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("warning: couldn't check for old aspc hooks: {e}");
+            return Ok(());
+        }
+    };
+    let after = match edit(before.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("warning: couldn't take old aspc hooks out of {rel}: {e}");
+            return Ok(());
+        }
+    };
+    if after != before {
+        write_json(&path, &after)?;
+        written.push(format!("{rel} (aspc's hooks removed)"));
+    }
+    Ok(())
+}
+
+/// Removes a file aspc wrote in full (it carries the mark); anything else stays.
+fn retire_owned(root: &Path, rel: &str, written: &mut Vec<String>) -> Result<(), String> {
+    let path = root.join(rel);
+    match fs::read_to_string(&path) {
+        Ok(t) if t.contains(MARK) => {
+            fs::remove_file(&path).map_err(|e| format!("can't remove {rel}: {e}"))?;
+            written.push(format!("{rel} (removed)"));
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            eprintln!("warning: can't read {rel} ({e}); init left it alone");
+            Ok(())
+        }
+    }
+}
+
+/// Takes out what an earlier init set up for a tool that is no longer in
+/// `targets:`, so its hooks stop running. Settings the user wrote stay.
+fn retire(root: &Path, tool: &str, written: &mut Vec<String>) -> Result<(), String> {
+    match tool {
+        "codex" => retire_json(root, ".codex/hooks.json", written, |v| merge_codex(v, &[], None)),
+        "zcode" => retire_json(root, ".zcode/config.json", written, |v| {
+            let shown = ".zcode/config.json";
+            let mut top = as_object(v, shown)?;
+            if let Some(hooks) = top.get_mut("hooks").and_then(Value::as_object_mut) {
+                if let Some(evmap) = hooks.remove("events") {
+                    hooks.insert("events".into(), merge_event_map(Some(evmap), &[], shown)?);
+                }
+            }
+            Ok(Value::Object(top))
+        }),
+        "antigravity" => retire_json(root, ".agents/hooks.json", written, |v| merge_antigravity(v, &[], None)),
+        "cline" => {
+            let all = ["pre_tool", "write", "turn_end"].map(String::from);
+            for (name, _) in cline_scripts(&all) {
+                retire_owned(root, &format!(".clinerules/hooks/{name}"), written)?;
+            }
+            Ok(())
+        }
+        "opencode" => retire_owned(root, ".opencode/plugins/aspc.js", written),
+        // Claude Code's settings are handled by `init_repo`.
+        _ => Ok(()),
+    }
+}
+
+/// Sets up every target other than Claude Code (which `init_repo` does itself),
+/// and takes out what an earlier init set up for tools no longer listed.
 /// `prefix` is the project's folder inside its git repo (`Some("")` at the
 /// repo root, `None` outside git).
 pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&str>) -> Result<Vec<String>, String> {
     let mut written = Vec::new();
-    let others: Vec<String> = targets(spec).into_iter().filter(|t| t != "claude").collect();
+    let chosen = targets(spec);
+    let others: Vec<String> = chosen.iter().filter(|t| *t != "claude").cloned().collect();
+    for t in KNOWN.iter().filter(|t| **t != "claude" && !chosen.iter().any(|c| c == *t)) {
+        retire(root, t, &mut written)?;
+    }
+    let has = |t: &str| others.iter().any(|x| x == t);
+    // `native_asks: off` keeps every ask with aspc; denies still go native.
+    let asks: &[String] = if spec.config.native_asks.as_deref() == Some("off") { &[] } else { &spec.config.ask };
     if others.is_empty() {
+        // No other tool left: aspc's native rules and launcher go too.
+        written.extend(crate::native::write_native(root, MARK, &[], &[], false, false)?);
+        retire_owned(root, ".aspc/hook.sh", &mut written)?;
         return Ok(written);
     }
     let events = wired_events(spec);
@@ -491,20 +585,8 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
                 // Scripts without aspc's mark are the user's and stay.
                 let all = ["pre_tool", "write", "turn_end"].map(String::from);
                 for (name, _) in cline_scripts(&all) {
-                    if wanted.iter().any(|(n, _)| *n == name) {
-                        continue;
-                    }
-                    let rel = format!(".clinerules/hooks/{name}");
-                    let path = root.join(&rel);
-                    match fs::read_to_string(&path) {
-                        Ok(t) if t.contains(MARK) => {
-                            fs::remove_file(&path).map_err(|e| format!("can't remove {rel}: {e}"))?;
-                            written.push(format!("{rel} (removed)"));
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        // Unreadable: say so rather than leave a stale hook quietly.
-                        Err(e) => return Err(format!("can't read {rel} to see whether aspc wrote it: {e}")),
+                    if !wanted.iter().any(|(n, _)| *n == name) {
+                        retire_owned(root, &format!(".clinerules/hooks/{name}"), &mut written)?;
                     }
                 }
             }
@@ -515,12 +597,12 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
         }
     }
     // Asks and denies go into Codex's and OpenCode's own permission settings,
-    // so those tools show their own approval prompt.
-    let has = |t: &str| others.iter().any(|x| x == t);
+    // so those tools show their own approval prompt. A tool no longer listed
+    // has aspc's entries taken out.
     written.extend(crate::native::write_native(
         root,
         MARK,
-        &spec.config.ask,
+        asks,
         &spec.config.deny,
         has("codex"),
         has("opencode"),
@@ -661,4 +743,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn dropping_a_target_takes_its_hooks_out() {
+        let d = std::env::temp_dir().join(format!("aspc-targets-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".codex")).unwrap();
+        // The user's own Codex hook and OpenCode permission must survive.
+        std::fs::write(
+            d.join(".codex/hooks.json"),
+            json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./lint.sh"}]}]}}).to_string(),
+        )
+        .unwrap();
+        let user = json!({"action": "shell", "resource": "*", "effect": "allow"});
+        std::fs::write(d.join("opencode.json"), json!({"permissions": [user]}).to_string()).unwrap();
+        let spec = |targets: &str| {
+            crate::parser::parse_spec(
+                &format!("config:\n  targets: {targets}\n  ask: \"Bash(npm install:*)\"\non turn_end:\n  prompt \"done?\"\n"),
+                "repo.aspc",
+            )
+            .unwrap()
+        };
+        init_targets(&spec("all"), &d, "repo.aspc", None).unwrap();
+        for f in [".clinerules/hooks/TaskComplete", ".opencode/plugins/aspc.js", ".codex/rules/aspc.rules", ".aspc/native.json"] {
+            assert!(d.join(f).exists(), "{f}");
+        }
+        let out = init_targets(&spec("claude"), &d, "repo.aspc", None).unwrap();
+        for f in [".clinerules/hooks/TaskComplete", ".opencode/plugins/aspc.js", ".codex/rules/aspc.rules", ".aspc/native.json", ".aspc/hook.sh"] {
+            assert!(!d.join(f).exists(), "{f} should be gone: {out:?}");
+        }
+        let codex = std::fs::read_to_string(d.join(".codex/hooks.json")).unwrap();
+        assert!(codex.contains("./lint.sh") && !codex.contains(".aspc/hook.sh"), "{codex}");
+        for f in [".zcode/config.json", ".agents/hooks.json"] {
+            let t = std::fs::read_to_string(d.join(f)).unwrap();
+            assert!(!t.contains(".aspc/hook.sh"), "{f}: {t}");
+        }
+        let oc: Value = serde_json::from_str(&std::fs::read_to_string(d.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(oc["permissions"], json!([user]));
+        // Dropping one tool of several leaves the others set up.
+        init_targets(&spec("codex, opencode"), &d, "repo.aspc", None).unwrap();
+        init_targets(&spec("codex"), &d, "repo.aspc", None).unwrap();
+        assert!(d.join(".codex/rules/aspc.rules").exists() && !d.join(".opencode/plugins/aspc.js").exists());
+        let oc: Value = serde_json::from_str(&std::fs::read_to_string(d.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(oc["permissions"], json!([user]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn native_asks_off_writes_denies_only() {
+        let d = std::env::temp_dir().join(format!("aspc-targets-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let s = crate::parser::parse_spec(
+            "config:\n  targets: codex\n  native_asks: off\n  ask: \"Bash(npm install:*)\"\n  deny: \"Bash(git push --force:*)\"\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        init_targets(&s, &d, "repo.aspc", None).unwrap();
+        let rules = std::fs::read_to_string(d.join(".codex/rules/aspc.rules")).unwrap();
+        assert!(rules.contains("forbidden") && !rules.contains("\"prompt\""), "{rules}");
+        assert!(!crate::native::covers(&d, "codex", "Bash(npm install:*)"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

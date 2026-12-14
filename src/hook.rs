@@ -1505,9 +1505,13 @@ fn resolve_format(format: Format, ev: &HookEvent) -> Format {
 
 /// Will the tool itself prompt for every reason behind this ask? Only when
 /// each came from a `config: ask:` rule that init wrote into the tool's own
-/// settings. OpenCode may not split shell chains, so there only a single
-/// command counts.
-fn natively_asked(verdict: &HookVerdict, ev: &HookEvent, fmt: Format, root: &std::path::Path) -> bool {
+/// settings, and those settings still hold it (`native_asks: off` keeps every
+/// ask with aspc). OpenCode may not split shell chains, so there only a
+/// single command counts.
+fn natively_asked(spec: &Spec, verdict: &HookVerdict, ev: &HookEvent, fmt: Format, root: &std::path::Path) -> bool {
+    if spec.config.native_asks.as_deref() == Some("off") {
+        return false;
+    }
     let tool = match fmt {
         Format::Codex => "codex",
         Format::OpenCode => "opencode",
@@ -1609,17 +1613,10 @@ fn render_claude(verdict: &HookVerdict, ev: &HookEvent, can_ask: bool) -> (Strin
     (text, 0)
 }
 
-/// Reads stdin, evaluates, optionally runs `run` commands, renders.
-pub fn run_hook(
-    spec: &Spec,
-    cli_event: &str,
-    input: &str,
-    root: &RootPaths,
-    format: Format,
-    exec_run: Option<Duration>,
-) -> Result<(String, u8), String> {
-    let ev = HookEvent::from_json(input, cli_event, root)?;
-    let mut verdict = eval_hook(spec, &ev, root);
+/// Evaluates one event and settles its ask: passed to the tool's own prompt,
+/// spent from an `aspc approve`, or left with a code to approve.
+fn decide(spec: &Spec, ev: &HookEvent, root: &RootPaths, fmt: Format) -> HookVerdict {
+    let mut verdict = eval_hook(spec, ev, root);
     // A call that changes several files (a Codex patch) is checked for each.
     for (i, extra) in ev.extra_paths.iter().enumerate() {
         let (file, replaced) = ev.extra_edits.get(i).cloned().unwrap_or((None, None));
@@ -1633,16 +1630,15 @@ pub fn run_hook(
         };
         verdict.merge(eval_hook(spec, &one, root));
     }
-    let fmt = resolve_format(format, &ev);
     // Asks that init copied into the tool's own permission settings pass
     // through here, so the tool shows its own approval prompt.
-    if ev.event == "pre_tool" && verdict.decision == "ask" && natively_asked(&verdict, &ev, fmt, &root.given) {
+    if ev.event == "pre_tool" && verdict.decision == "ask" && natively_asked(spec, &verdict, ev, fmt, &root.given) {
         verdict.decision = "allow".into();
         verdict.reasons.clear();
     }
     // Any other ask, where the tool can't ask, waits for `aspc approve <code>`.
     if ev.event == "pre_tool" && verdict.decision == "ask" && cannot_ask(fmt) {
-        let code = crate::approve::code_for(&ev);
+        let code = crate::approve::code_for(ev);
         if crate::approve::take(&root.given, &code) {
             verdict.decision = "allow".into();
             verdict.reasons.clear();
@@ -1651,6 +1647,43 @@ pub fn run_hook(
             verdict.approval = Some(code);
         }
     }
+    verdict
+}
+
+/// Reads stdin, evaluates, optionally runs `run` commands, renders.
+pub fn run_hook(
+    spec: &Spec,
+    cli_event: &str,
+    input: &str,
+    root: &RootPaths,
+    format: Format,
+    exec_run: Option<Duration>,
+) -> Result<(String, u8), String> {
+    let ev = HookEvent::from_json(input, cli_event, root)?;
+    let fmt = resolve_format(format, &ev);
+    let finishing = ev.client == Client::Cline && ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse");
+    let mut before = None;
+    if finishing {
+        // Cline finishes a task with a tool call (`attempt_completion`), which
+        // is checked twice: first as a tool call, so `pre_tool` asks and
+        // denies apply to it like any other, then as the end of the turn.
+        // A refusal here is final and doesn't use up the one send-back.
+        let pre = HookEvent { event: "pre_tool".into(), stop_hook_active: false, ..ev.clone() };
+        let mut v = decide(spec, &pre, root, fmt);
+        if v.blocks() || v.decision == "ask" {
+            if let Some(timeout) = exec_run {
+                if v.decision != "deny" {
+                    exec_runs(&mut v, &root.given, timeout);
+                }
+            }
+            return Ok(render(&v, &pre, format));
+        }
+        before = Some(v);
+    }
+    let mut verdict = decide(spec, &ev, root, fmt);
+    if let Some(v) = before {
+        verdict.merge(v);
+    }
     if let Some(timeout) = exec_run {
         if !verdict.decision.eq("deny") {
             exec_runs(&mut verdict, &root.given, timeout);
@@ -1658,7 +1691,7 @@ pub fn run_hook(
     }
     // Cline: block finishing a task once in a row, as Stop does elsewhere.
     // After the `run` commands, so a failing one counts too.
-    if ev.client == Client::Cline && ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse") {
+    if finishing {
         if let Err(e) = harness::cline_mark_stop(&root.given, &ev, verdict.blocks()) {
             // Without the marker every finish would be sent back, forever.
             let mut open: Vec<String> =
@@ -2111,6 +2144,66 @@ mod tests {
         assert!(out.contains("\"cancel\":true"), "{out}");
         let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, t).unwrap();
         assert!(out.contains("\"cancel\":false"), "sent back once only: {out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_finishing_gets_pre_tool_rules_first() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "TODO\n").unwrap();
+        let src = "layer app src/**:\n  !regex TODO -> an issue link\non pre_tool:\n  if tool = attempt_completion:\n    prompt \"run the release checklist first\"\n    deny\non turn_end:\n  check\n";
+        let s = spec(src);
+        let finish = json!({"hookName": "PreToolUse", "taskId": "t1",
+            "preToolUse": {"tool": "attempt_completion", "parameters": {"result": "done"}}}).to_string();
+        // The pre_tool deny holds every time; it isn't a once-only send-back.
+        for _ in 0..3 {
+            let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+            let j: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(j["cancel"], true, "{out}");
+            assert!(out.contains("release checklist"), "{out}");
+        }
+        // Without the deny, the end-of-turn check still sends it back once.
+        let s = spec("layer app src/**:\n  !regex TODO -> an issue link\non turn_end:\n  check\n");
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        assert!(out.contains("!regex TODO"), "{out}");
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        assert!(out.contains("\"cancel\":false"), "{out}");
+        // An ask on finishing waits for `aspc approve`, like any Cline ask.
+        let s = spec("config:\n  ask: attempt_completion\n");
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        assert!(out.contains("\"cancel\":true") && out.contains("aspc approve"), "{out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn native_asks_off_keeps_the_ask_with_aspc() {
+        let (r, d) = root();
+        let s = spec("config:\n  ask: \"Bash(npm install:*)\"\n  native_asks: off\n");
+        crate::native::write_native(&r.given, "MARK", &s.config.ask, &[], true, true).unwrap();
+        let input = claude("PreToolUse", "Bash", json!({"command": "npm install left-pad"}));
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn edited_tool_settings_no_longer_count_as_asking() {
+        let (r, d) = root();
+        let s = spec("config:\n  ask: \"Bash(npm install:*)\"\n");
+        crate::native::write_native(&r.given, "MARK", &s.config.ask, &[], true, true).unwrap();
+        let input = claude("PreToolUse", "Bash", json!({"command": "npm install left-pad"}));
+        // Someone emptied Codex's rules file after init: aspc asks again.
+        std::fs::write(d.join(crate::native::CODEX_RULES), "# MARK\n").unwrap();
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        // An allow added after aspc's entry in OpenCode wins there, so aspc asks.
+        let path = d.join("opencode.json");
+        let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        cfg["permissions"].as_array_mut().unwrap().push(json!({"action": "shell", "resource": "*", "effect": "allow"}));
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::OpenCode, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
         let _ = std::fs::remove_dir_all(d);
     }
 
