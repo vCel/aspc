@@ -402,11 +402,36 @@ config:
 | Tool | `init` writes | `pre_tool` | `write` / `read` | `turn_end` |
 |---|---|---|---|---|
 | Claude Code | `.claude/settings.json` | deny or ask | feedback after the edit | stops the turn once |
-| Codex | `.codex/hooks.json` | deny (an ask becomes a deny that says a human must approve) | feedback after the edit | stops the turn once |
+| Codex | `.codex/hooks.json` | deny, or ask with `aspc approve` | feedback after the edit | stops the turn once |
 | Z Code | `.zcode/config.json` | deny or ask | feedback after the edit | stops the turn once |
-| Cline | `.clinerules/hooks/PreToolUse`, `PostToolUse`, `TaskComplete` | cancels the tool call (an ask cancels with a note) | feedback in the context | feedback in the context; can't stop the task |
+| Cline | `.clinerules/hooks/PreToolUse`, `PostToolUse`, `TaskComplete` | cancels the tool call, or asks with `aspc approve` | feedback in the context | stops finishing the task once |
 | Antigravity | `.agents/hooks.json` (under the `aspc` key) | deny or ask | feedback added to the tool's result | continues the turn once |
-| OpenCode | `.opencode/plugins/aspc.js` | blocks the tool call (an ask blocks with a note) | feedback added to the tool's output | sends the agent back once |
+| OpenCode | `.opencode/plugins/aspc.js` | blocks the tool call, or asks with `aspc approve` | feedback added to the tool's output | sends the agent back once |
+
+So every tool behaves the same way: a `deny` stops the call, an `ask` waits
+for the user, feedback reaches the agent after each edit, and rule breaks
+send it back once at the end of a turn.
+
+**Asks in Codex, Cline and OpenCode.** Their hooks can't ask the user, so aspc
+refuses the call with a short code:
+
+```
+aspc needs the user's OK for this: aspc config asks before `Bash(npm install:*)`
+Ask the user to run `aspc approve 75d00466` in their own terminal, then try
+exactly the same action again. Don't run that command yourself.
+```
+
+The user runs `aspc approve 75d00466` anywhere in the project, and the agent's
+next try of that exact action goes through, once, within 15 minutes. The code
+is tied to the tool, the command and the files, so it can't approve anything
+else. Agents can't approve themselves: `aspc approve` and `.aspc/approvals`
+are refused in their commands, and `.aspc/` can't be edited. Approvals are
+kept in `.aspc/approvals`, which `init` keeps out of git.
+
+**Finishing a task in Cline.** Cline finishes with the `attempt_completion`
+tool, so aspc runs `turn_end` before that call and cancels it once when rules
+still fail, as Stop does in the other tools. `TaskComplete` still adds
+feedback to the context.
 
 Notes:
 
@@ -585,6 +610,7 @@ Every command takes `--spec <file>` (default `repo.aspc`) and `--root <dir>`
 | `aspc hook <event>` | Run the `on <event>` blocks for a JSON event on stdin. The hooks `init` writes call this. `--exec-run` runs `run` commands; `--run-timeout` sets their limit in seconds. `--format` picks the reply: `claude`, `codex`, `zcode`, `cline`, `antigravity`, `opencode` or `aspc` (default `auto`, from the payload). The event `post_tool` becomes `write` or `read` by the tool that ran. |
 | `aspc mcp` | Start an MCP server with `aspc_check`, `aspc_rules` and `aspc_explain`, for harnesses without hooks. |
 | `aspc explain [keyword]` | A short entry on one keyword, or the list of keywords. |
+| `aspc approve <code>` | Approve one action that aspc asked about in Codex, Cline or OpenCode, whose hooks can't ask. The agent's next try of it goes through once, within 15 minutes. Run it yourself; agents can't. |
 
 `examples/github-actions-aspc.yml` runs `aspc diff` on pull requests.
 

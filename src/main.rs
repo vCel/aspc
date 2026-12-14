@@ -2,6 +2,7 @@ mod ast;
 mod checker;
 mod explain;
 mod exporter;
+mod approve;
 mod harness;
 mod hook;
 mod mcp;
@@ -111,6 +112,15 @@ enum Commands {
     },
     /// Explain one rule keyword (`uses`, `!ast`, ...), or list them all
     Explain { keyword: Option<String> },
+    /// Approve one action that aspc asked about, in a tool whose hooks can't
+    /// ask (Codex, Cline, OpenCode). The agent's next try of it goes through.
+    Approve {
+        /// The code from the agent's message
+        code: String,
+        /// Project root (default: the nearest folder up with `.aspc/hook.sh`)
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
 }
 
 fn print_violations(vs: &[checker::Violation]) {
@@ -136,6 +146,23 @@ fn main() -> ExitCode {
 
     match cli.command {
         // Needs no spec, so it works even when repo.aspc doesn't load.
+        Commands::Approve { code, root } => {
+            let root = root.unwrap_or_else(|| approve::find_root(Path::new(".")));
+            match approve::add(&root, &code) {
+                Ok(()) => {
+                    println!(
+                        "approved {} for {} minutes; tell the agent to try again",
+                        code.trim().to_ascii_lowercase(),
+                        approve::VALID_SECS / 60
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("aspc: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Commands::Explain { keyword } => match keyword {
             None => {
                 print!("{}", explain::index());

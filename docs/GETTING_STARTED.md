@@ -142,9 +142,21 @@ Once set up, nobody has to start aspc:
 | The agent starts | It reads the rules in `AGENTS.md`. |
 | Before each tool call | aspc checks permissions and protects the spec and hook settings from edits. A `deny` stops the call. |
 | After each edit | aspc checks the edited file. With `if check_fail: deny`, the agent gets the broken rules and their fixes right away, and nothing when the file is fine. |
-| At the end of a turn | With `check`, the agent is sent back once to fix anything that still fails. |
+| At the end of a turn | With `check`, the agent is sent back once to fix anything that still fails. In Cline this happens when it tries to finish the task. |
 | On `git commit` | The pre-commit hook runs `aspc check`. |
 | In a pull request | `aspc diff` reports new breaks, new exceptions and spec changes (see below). |
+
+An `ask` works the same everywhere: the action waits for you. Claude Code,
+Z Code and Antigravity show their own prompt. Codex, Cline and OpenCode can't
+prompt from a hook, so the agent tells you a code instead:
+
+```
+Ask the user to run `aspc approve 75d00466` in their own terminal, then try
+exactly the same action again.
+```
+
+Run `aspc approve 75d00466` in your terminal and tell the agent to go ahead.
+The code only covers that one action, once, for 15 minutes.
 
 For example, if the agent writes `import axios from "axios"` in
 `src/features/cart.ts`, it gets this right after the edit:

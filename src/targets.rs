@@ -208,7 +208,12 @@ pub fn merge_antigravity(existing: Value, events: &[String], prefix: Option<&str
 
 /// Cline: one script per hook in `.clinerules/hooks/`, named after the hook.
 pub fn cline_scripts(events: &[String]) -> Vec<(&'static str, String)> {
-    plan(events)
+    let mut steps = plan(events);
+    // Cline finishes a task with a tool call, so turn_end needs PreToolUse too.
+    if steps.iter().any(|(e, _, _)| *e == "Stop") && !steps.iter().any(|(e, _, _)| *e == "PreToolUse") {
+        steps.insert(0, ("PreToolUse", Some("*"), "pre_tool"));
+    }
+    steps
         .into_iter()
         .map(|(ev, _, aspc_ev)| {
             let name = if ev == "Stop" { "TaskComplete" } else { ev };
@@ -320,6 +325,21 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
     }
     let events = wired_events(spec);
     write_owned(root, ".aspc/hook.sh", &hook_script(spec_rel), true, &mut written)?;
+    // Approvals and the Cline marker are local state, never committed.
+    let ignore = root.join(".aspc/.gitignore");
+    let mut text = std::fs::read_to_string(&ignore).unwrap_or_default();
+    let missing: Vec<&str> = ["approvals", ".cline-stop"]
+        .into_iter()
+        .filter(|l| !text.lines().any(|x| x.trim() == *l))
+        .collect();
+    if !missing.is_empty() {
+        for l in missing {
+            text.push_str(l);
+            text.push('\n');
+        }
+        std::fs::write(&ignore, text).map_err(|e| format!("can't write .aspc/.gitignore: {e}"))?;
+        written.push(".aspc/.gitignore".into());
+    }
     for t in &others {
         match t.as_str() {
             "codex" => {
@@ -402,6 +422,8 @@ mod tests {
     fn cline_and_opencode_only_wire_used_events() {
         let names: Vec<&str> = cline_scripts(&evs(&["pre_tool", "turn_end"])).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, vec!["PreToolUse", "TaskComplete"]);
+        let only_end: Vec<&str> = cline_scripts(&["turn_end".to_string()]).iter().map(|(n, _)| *n).collect();
+        assert_eq!(only_end, vec!["PreToolUse", "TaskComplete"], "finishing is a tool call in Cline");
         let js = opencode_plugin(&evs(&["pre_tool", "write"]));
         assert!(js.contains("new Set([\"pre_tool\", \"post_tool\"])"));
     }

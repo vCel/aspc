@@ -133,7 +133,36 @@ pub fn read_cline(v: &Value, ev: &mut HookEvent) -> Option<String> {
         ev.replaced = Some(old);
     }
     ev.tool = raw_tool.map(|t| normalize_tool(&t));
+    ev.task_id = str_of(v, &["taskId", "task_id"]);
     str_of(&params, &["path", "file_path", "filePath"])
+}
+
+/// Cline finishes a task with the `attempt_completion` tool. Before it runs,
+/// aspc checks the turn the way Stop does elsewhere, and lets the agent
+/// finish if it was already sent back once in a row (a marker in `.aspc/`).
+pub fn cline_completion(root: &std::path::Path, ev: &mut HookEvent) {
+    if ev.client != Client::Cline || ev.client_event.as_deref() != Some("PreToolUse") {
+        return;
+    }
+    let marker = root.join(".aspc").join(".cline-stop");
+    let task = ev.task_id.clone().unwrap_or_default();
+    if ev.tool.as_deref() == Some("attempt_completion") {
+        ev.event = "turn_end".into();
+        ev.stop_hook_active = std::fs::read_to_string(&marker).is_ok_and(|t| t.trim() == task);
+    } else if marker.exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+/// Remembers that Cline was sent back from finishing, or forgets it.
+pub fn cline_mark_stop(root: &std::path::Path, ev: &HookEvent, blocked: bool) {
+    let marker = root.join(".aspc").join(".cline-stop");
+    if blocked && !ev.stop_hook_active {
+        let _ = std::fs::create_dir_all(root.join(".aspc"));
+        let _ = std::fs::write(&marker, ev.task_id.clone().unwrap_or_default());
+    } else {
+        let _ = std::fs::remove_file(&marker);
+    }
 }
 
 /// Fills `ev` from an Antigravity payload (`hookEventName`, `toolCall` with
@@ -171,10 +200,15 @@ pub fn resolve_post_tool(ev: &mut HookEvent) {
 // ---------------------------------------------------------------------------
 
 /// What "ask" becomes in tools that can't ask the user from a hook.
-pub fn ask_as_deny(reason: &str) -> String {
-    format!(
-        "aspc needs a human to approve this: {reason}\nAsk the user to approve it or to do it themselves."
-    )
+pub fn ask_as_deny(reason: &str, code: Option<&str>) -> String {
+    match code {
+        Some(code) => format!(
+            "aspc needs the user's OK for this: {reason}\nAsk the user to run `aspc approve {code}` in their own terminal, then try exactly the same action again. Don't run that command yourself."
+        ),
+        None => format!(
+            "aspc needs a human to approve this: {reason}\nAsk the user to approve it or to do it themselves."
+        ),
+    }
 }
 
 /// Cline: one line of JSON, `{"cancel", "contextModification", "errorMessage"}`.
@@ -185,10 +219,13 @@ pub fn render_cline(verdict: &HookVerdict, ev: &HookEvent) -> String {
     let reason = verdict.block_text();
     let mut out = serde_json::Map::new();
     let before = ev.event == "pre_tool";
-    let stop = before && (verdict.blocks() || verdict.decision == "ask");
+    // Finishing a task (attempt_completion) is checked like the end of a turn.
+    let finishing = ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse");
+    let stop = (before && (verdict.blocks() || verdict.decision == "ask"))
+        || (finishing && verdict.blocks() && !ev.stop_hook_active);
     out.insert("cancel".into(), json!(stop));
     if stop {
-        let msg = if verdict.blocks() { reason } else { ask_as_deny(&reason) };
+        let msg = if verdict.blocks() { reason } else { ask_as_deny(&reason, verdict.approval.as_deref()) };
         out.insert("errorMessage".into(), json!(msg));
         if !context.is_empty() {
             out.insert("contextModification".into(), json!(context));
@@ -259,7 +296,7 @@ pub fn render_opencode(verdict: &HookVerdict, ev: &HookEvent) -> String {
     if verdict.blocks() {
         out.insert("block".into(), json!(reason));
     } else if verdict.decision == "ask" && ev.event == "pre_tool" {
-        out.insert("block".into(), json!(ask_as_deny(&reason)));
+        out.insert("block".into(), json!(ask_as_deny(&reason, verdict.approval.as_deref())));
     }
     if !context.is_empty() {
         out.insert("context".into(), json!(context));

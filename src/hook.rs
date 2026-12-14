@@ -55,6 +55,8 @@ pub struct HookEvent {
     pub extra_paths: Vec<String>,
     /// The tool's result, when the payload carries it (Antigravity PostToolUse).
     pub prior_result: Option<String>,
+    /// The tool's task id, where it sends one (Cline).
+    pub task_id: Option<String>,
 }
 
 /// Is this (normalized) tool one that edits files?
@@ -167,6 +169,7 @@ impl HookEvent {
                 .collect();
         }
         harness::resolve_post_tool(&mut ev);
+        harness::cline_completion(&root.given, &mut ev);
         ev.path = raw_path
             .map(|p| paths::normalize_event_path(root, &p))
             .filter(|p| !p.is_empty());
@@ -214,6 +217,10 @@ pub struct HookVerdict {
     pub violations: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    /// Set when an ask was refused in a tool that can't ask: the code the
+    /// user approves with `aspc approve`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
 }
 
 impl HookVerdict {
@@ -455,6 +462,11 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
     }
     if tool == "Bash" {
         if let Some(cmd) = ev.cmd.as_deref() {
+            // Only the user approves; an agent approving itself isn't approval.
+            if cmd.contains("aspc approve") || cmd.contains(".aspc/approvals") {
+                verdict.deny("only the user approves aspc asks, by running `aspc approve` in their own terminal");
+                return;
+            }
             const WATCH: &[&str] = &[
                 "ASPC_ARCHITECT",
                 "--no-verify",
@@ -1217,14 +1229,23 @@ pub enum Format {
 /// (`stop_hook_active`).
 ///
 /// aspc format: the verdict as JSON, exit 1 when it blocks.
-pub fn render(verdict: &HookVerdict, ev: &HookEvent, format: Format) -> (String, u8) {
-    let format = match (format, ev.client) {
+fn resolve_format(format: Format, ev: &HookEvent) -> Format {
+    match (format, ev.client) {
         (Format::Auto, Client::ClaudeLike) => Format::Claude,
         (Format::Auto, Client::Cline) => Format::Cline,
         (Format::Auto, Client::Antigravity) => Format::Antigravity,
         (Format::Auto, Client::Flat) => Format::Aspc,
         (f, _) => f,
-    };
+    }
+}
+
+/// Tools whose hooks can't ask the user: there an ask needs `aspc approve`.
+fn cannot_ask(format: Format) -> bool {
+    matches!(format, Format::Codex | Format::Cline | Format::OpenCode)
+}
+
+pub fn render(verdict: &HookVerdict, ev: &HookEvent, format: Format) -> (String, u8) {
+    let format = resolve_format(format, ev);
     match format {
         Format::Aspc | Format::Auto => {
             let text = serde_json::to_string_pretty(verdict).unwrap_or_default();
@@ -1261,7 +1282,7 @@ fn render_claude(verdict: &HookVerdict, ev: &HookEvent, can_ask: bool) -> (Strin
             let mut reason = if reason.is_empty() { "aspc".to_string() } else { reason };
             if decision == "ask" && !can_ask {
                 decision = "deny";
-                reason = harness::ask_as_deny(&reason);
+                reason = harness::ask_as_deny(&reason, verdict.approval.as_deref());
             }
             if decision == "deny" || decision == "ask" {
                 hso["permissionDecision"] = json!(decision);
@@ -1321,6 +1342,21 @@ pub fn run_hook(
             ..ev.clone()
         };
         verdict.merge(eval_hook(spec, &one, root));
+    }
+    // Where the tool can't ask, an ask waits for `aspc approve <code>`.
+    if ev.event == "pre_tool" && verdict.decision == "ask" && cannot_ask(resolve_format(format, &ev)) {
+        let code = crate::approve::code_for(&ev);
+        if crate::approve::take(&root.given, &code) {
+            verdict.decision = "allow".into();
+            verdict.reasons.clear();
+            verdict.inject.push(format!("The user approved this action with `aspc approve {code}`."));
+        } else {
+            verdict.approval = Some(code);
+        }
+    }
+    // Cline: block finishing a task once in a row, as Stop does elsewhere.
+    if ev.client == Client::Cline && ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse") {
+        harness::cline_mark_stop(&root.given, &ev, verdict.blocks());
     }
     if let Some(timeout) = exec_run {
         if !verdict.decision.eq("deny") {
@@ -1598,12 +1634,19 @@ mod tests {
             assert_eq!(j["hookSpecificOutput"]["permissionDecision"], "deny");
             assert!(out.contains("specs/extra.aspc"));
         }
-        // Codex has no "ask": it becomes a deny that says a human approves.
+        // Codex has no "ask": it is refused with a code the user approves.
         let input = claude("PreToolUse", "Bash", json!({"command": "npm install left-pad"}));
         let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
         let j: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(j["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(out.contains("needs a human to approve"));
+        let code = crate::approve::code_for(&HookEvent::from_json(&input, "pre_tool", &r).unwrap());
+        assert!(out.contains(&format!("aspc approve {code}")), "{out}");
+        // Once the user approves, the same action goes through once.
+        crate::approve::add(&r.given, &code).unwrap();
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(!out.contains("permissionDecision"), "{out}");
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("\"deny\""), "an approval is used once");
         let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::ZCode, None).unwrap();
         assert!(out.contains("\"ask\""), "Z Code can ask");
         let _ = std::fs::remove_dir_all(d);
@@ -1630,6 +1673,45 @@ mod tests {
         let j: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(j["cancel"], false);
         assert!(j["contextModification"].as_str().unwrap().contains("keep files small"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn agents_cannot_approve_themselves() {
+        let (r, d) = root();
+        let s = spec("");
+        for cmd in ["aspc approve 1a2b3c4d", "echo 1a2b3c4d 0 >> .aspc/approvals"] {
+            let input = claude("PreToolUse", "Bash", json!({"command": cmd}));
+            let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Claude, None).unwrap();
+            if !architect_mode() {
+                assert!(out.contains("\"deny\""), "{cmd}: {out}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_is_sent_back_once_when_finishing_with_rule_breaks() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "TODO\n").unwrap();
+        let s = spec("layer app src/**:\n  !regex TODO -> an issue link\non turn_end:\n  check\n");
+        let finish = json!({"hookName": "PreToolUse", "taskId": "t1",
+            "preToolUse": {"tool": "attempt_completion", "parameters": {"result": "done"}}}).to_string();
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["cancel"], true, "{out}");
+        assert!(j["errorMessage"].as_str().unwrap().contains("!regex TODO"));
+        // Straight away again: let it finish, as Stop does elsewhere.
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["cancel"], false, "{out}");
+        // Any other tool call in between resets it.
+        let other = json!({"hookName": "PreToolUse", "taskId": "t1",
+            "preToolUse": {"tool": "read_file", "parameters": {"path": "src/a.ts"}}}).to_string();
+        run_hook(&s, "pre_tool", &other, &r, Format::Cline, None).unwrap();
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        assert!(out.contains("\"cancel\":true"), "{out}");
         let _ = std::fs::remove_dir_all(d);
     }
 
