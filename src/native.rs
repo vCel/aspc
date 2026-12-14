@@ -349,7 +349,10 @@ fn md_agent_sets_rules(dir: &Path, depth: usize) -> bool {
     entries.into_iter().any(|e| {
         let Ok(e) = e else { return true };
         let p = e.path();
-        if p.is_dir() {
+        // An entry aspc can't look at (a folder that lists but can't be
+        // entered) counts as an agent with unknown rules.
+        let Ok(meta) = fs::metadata(&p) else { return true };
+        if meta.is_dir() {
             depth >= 8 || md_agent_sets_rules(&p, depth + 1)
         } else {
             p.extension().is_some_and(|x| x == "md")
@@ -569,6 +572,20 @@ mod tests {
         assert!(!covers(&dir, "opencode", &asks[1]));
         fs::remove_dir_all(dir.join(".opencode/agents")).unwrap();
         assert!(covers(&dir, "opencode", &asks[1]));
+        // A folder that lists but can't be entered keeps the ask (root can
+        // enter anything, so this part only runs as a normal user).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let agents = dir.join(".opencode/agents");
+            fs::create_dir_all(agents.join("team")).unwrap();
+            fs::set_permissions(&agents, fs::Permissions::from_mode(0o444)).unwrap();
+            if fs::metadata(agents.join("team")).is_err() {
+                assert!(!covers(&dir, "opencode", &asks[1]));
+            }
+            fs::set_permissions(&agents, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(&agents).unwrap();
+        }
         // A folder aspc can't look into keeps the ask.
         fs::write(dir.join(".opencode/agents"), "not a folder").unwrap();
         assert!(!covers(&dir, "opencode", &asks[1]));
