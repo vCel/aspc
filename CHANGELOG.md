@@ -51,6 +51,10 @@ only Claude Code.
   `bench/speed.py` and `bench/sizes.py` rerun the measurements.
 - docs/GETTING_STARTED.md: install, a first spec, `aspc init` for each tool,
   turning hooks on in each tool, what runs automatically, and the CI gate.
+- README visuals: a logo, badges, an animated terminal demo recorded from
+  real aspc runs, an AGENTS.md vs aspc comparison, a how-it-works diagram and
+  a speed chart of the measured numbers. They are SVGs in `docs/assets/`, with
+  light and dark versions, made by the scripts in `docs/assets/gen/`.
 
 ## Not yet
 - These tools' payloads and replies follow their hook docs and are covered by
