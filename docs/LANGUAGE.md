@@ -682,6 +682,12 @@ These apply without any spec lines:
 Every command takes `--spec <file>` (default `repo.aspc`) and `--root <dir>`
 (default `.`).
 
+In a terminal, `check`, `diff` and their errors are in colour: the file and
+line in bold, the layer in magenta, the rule in yellow and the fix in green.
+Piped output, hooks, MCP and the AGENTS.md block are always plain text.
+`--color never` turns colour off and `--color always` keeps it when piped.
+aspc also follows `NO_COLOR` and `CLICOLOR_FORCE`.
+
 | Command | What it does |
 |---|---|
 | `aspc check` | Check every file against the layer rules. Exit 1 on violations, 2 on a spec error. `--exceptions` also lists breaks that `aspc-allow` comments allow. |

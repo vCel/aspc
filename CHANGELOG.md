@@ -1,6 +1,10 @@
 # Unreleased
 
 ## Added
+- Colour in the terminal for `check`, `diff`, `check --exceptions` and error
+  and note labels. Only when printing to a terminal; `--color auto|always|never`
+  and `NO_COLOR` / `CLICOLOR_FORCE` change that. Hook, MCP and agent output
+  stay plain.
 - `native_asks: off` in `config`: aspc asks itself, with `aspc approve`, even
   in Codex and OpenCode. `init` then copies only `deny` rules into their
   settings. Default `on`.

@@ -29,25 +29,43 @@ pub struct Violation {
 }
 
 impl Violation {
+    /// `file:line [layer] rule -> fix (id: x)`, as plain text for agents, hooks
+    /// and files.
     pub fn render(&self) -> String {
+        self.render_with(&Palette::plain())
+    }
+
+    /// The same line with terminal colours. `anstream` takes them out again when
+    /// the output isn't a terminal or colour is turned off.
+    pub fn render_styled(&self) -> String {
+        self.render_with(&Palette::styled())
+    }
+
+    fn render_with(&self, p: &Palette) -> String {
+        let Palette { loc, layer, rule, fix, id } = p;
+        let base = format!("{loc}{}:{}{loc:#} {layer}[{}]{layer:#} {rule}{}{rule:#}", self.file, self.line, self.layer, self.rule);
         let base = match &self.replacement {
             // A one-word replacement names what to use; a sentence is shown as written.
-            Some(rep) if rep.contains(char::is_whitespace) => {
-                format!("{}:{} [{}] {} -> {}", self.file, self.line, self.layer, self.rule, rep)
-            }
-            Some(rep) => format!("{}:{} [{}] {} -> use {}", self.file, self.line, self.layer, self.rule, rep),
-            None => format!("{}:{} [{}] {}", self.file, self.line, self.layer, self.rule),
+            Some(rep) if rep.contains(char::is_whitespace) => format!("{base} {fix}-> {rep}{fix:#}"),
+            Some(rep) => format!("{base} {fix}-> use {rep}{fix:#}"),
+            None => base,
         };
         match &self.id {
-            Some(id) => format!("{base} (id: {id})"),
+            Some(i) => format!("{base} {id}(id: {i}){id:#}"),
             None => base,
         }
     }
 
-    /// `file:line [layer] rule (id: x) allowed: reason`, for exception lists.
-    pub fn render_exception(&self) -> String {
+    /// `file:line [layer] rule (id: x) allowed: reason`, for exception lists,
+    /// with terminal colours.
+    pub fn render_exception_styled(&self) -> String {
+        self.render_exception_with(&Palette::styled())
+    }
+
+    fn render_exception_with(&self, p: &Palette) -> String {
+        let Palette { loc, layer, rule, fix, id } = p;
         format!(
-            "{}:{} [{}] {} (id: {}) allowed: {}",
+            "{loc}{}:{}{loc:#} {layer}[{}]{layer:#} {rule}{}{rule:#} {id}(id: {}){id:#} {fix}allowed: {}{fix:#}",
             self.file,
             self.line,
             self.layer,
@@ -55,6 +73,33 @@ impl Violation {
             self.id.as_deref().unwrap_or("-"),
             self.allowed.as_deref().unwrap_or("")
         )
+    }
+}
+
+/// Styles for the parts of a violation line. The plain palette writes nothing.
+struct Palette {
+    loc: anstyle::Style,
+    layer: anstyle::Style,
+    rule: anstyle::Style,
+    fix: anstyle::Style,
+    id: anstyle::Style,
+}
+
+impl Palette {
+    fn plain() -> Self {
+        let none = anstyle::Style::new();
+        Palette { loc: none, layer: none, rule: none, fix: none, id: none }
+    }
+
+    fn styled() -> Self {
+        use anstyle::{AnsiColor, Style};
+        Palette {
+            loc: Style::new().bold(),
+            layer: Style::new().fg_color(Some(AnsiColor::Magenta.into())),
+            rule: Style::new().fg_color(Some(AnsiColor::Yellow.into())),
+            fix: Style::new().fg_color(Some(AnsiColor::Green.into())),
+            id: Style::new().dimmed(),
+        }
     }
 }
 
@@ -1436,6 +1481,37 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn styled_lines_match_plain_lines_once_colours_are_taken_out() {
+        let strip = |s: &str| Regex::new(r"\x1b\[[0-9;]*m").unwrap().replace_all(s, "").to_string();
+        let mut v = Violation {
+            file: "src/a.ts".into(),
+            line: 3,
+            layer: "ui".into(),
+            rule: "!ast fetch(".into(),
+            snippet: String::new(),
+            replacement: Some("call the api client".into()),
+            id: Some("no-fetch".into()),
+            allowed: None,
+        };
+        for rep in [Some("call the api client"), Some("Button"), None] {
+            v.replacement = rep.map(String::from);
+            for id in [Some("no-fetch"), None] {
+                v.id = id.map(String::from);
+                let styled = v.render_styled();
+                assert!(styled.contains('\x1b'), "{styled}");
+                assert_eq!(strip(&styled), v.render());
+                assert!(!v.render().contains('\x1b'));
+            }
+        }
+        v.id = Some("no-fetch".into());
+        v.allowed = Some("legacy page".into());
+        assert_eq!(
+            strip(&v.render_exception_styled()),
+            "src/a.ts:3 [ui] !ast fetch( (id: no-fetch) allowed: legacy page"
+        );
     }
 
     #[test]

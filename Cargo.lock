@@ -65,6 +65,8 @@ dependencies = [
 name = "aspc"
 version = "0.13.0"
 dependencies = [
+ "anstream",
+ "anstyle",
  "clap",
  "globset",
  "ignore",
