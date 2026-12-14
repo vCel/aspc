@@ -652,10 +652,12 @@ fn check_file(cl: &CompiledLayer, ctx: &CheckCtx, rel: &str, content: &str, out:
                     let owners: Vec<&str> = ctx
                         .layers
                         .iter()
-                        .filter(|l| l.matcher.matches(&file))
+                        .filter(|l| l.matcher.matches(&file) && !l.matcher.matches(rel))
                         .map(|l| l.layer.name.as_str())
                         .collect();
                     // Unlayered files, and files that are also in this layer, are fine.
+                    // A layer that also holds the importing file (a catch-all like
+                    // `secrets **/*.ts`) is shared ground, not another layer.
                     if owners.is_empty() || owners.contains(&layer.as_str()) {
                         continue;
                     }
@@ -1715,6 +1717,25 @@ mod tests {
             ]
         );
         assert_eq!(vs[1].render(), "src/ui/mod.rs:1 [ui] uses crate::core::run (in layer app, not in: none) -> keep ui free of app code");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catch_all_layers_dont_count_for_uses() {
+        let root = tmpdir("uses-catchall");
+        write(&root, "src/app/store.ts", "export const s = 1;\n");
+        write(&root, "src/lib/fmt.ts", "export const f = 1;\n");
+        write(&root, "src/ui/button.ts", "import { f } from '../lib/fmt';\nimport { s } from '../app/store';\n");
+        let spec = parse_spec(
+            "layer secrets src/**/*.ts:\n  !regex api_key\nlayer app src/app/**:\nlayer ui src/ui/**:\n  uses none\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        crate::parser::validate_spec(&spec).unwrap();
+        let vs = run_check(&spec, &root).unwrap();
+        let got: Vec<&str> = vs.iter().map(|v| v.rule.as_str()).collect();
+        // lib/fmt is only in `secrets`, which holds the importing file too, so it's shared ground.
+        assert_eq!(got, vec!["uses ../app/store (in layer app, not in: none)"]);
         let _ = fs::remove_dir_all(&root);
     }
 

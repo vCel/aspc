@@ -1257,10 +1257,15 @@ pub fn parse_static_rule(line: &str, line_no: usize, source: &str) -> Result<Sta
         ));
     };
 
-    let (rest, id) = split_rule_id(rest);
-    let (lhs, rhs) = match split_outside_quotes_once(rest, "->") {
-        Some((l, r)) => (l.trim(), Some(unquote(r.trim()))),
-        None => (rest.trim(), None),
+    let bare_regex = kind == RuleKind::Regex && !starts_with_quote(rest);
+    let (lhs, rhs, id) = if bare_regex {
+        split_bare_regex(rest)
+    } else {
+        let (rest, id) = split_rule_id(rest);
+        match split_outside_quotes_once(rest, "->") {
+            Some((l, r)) => (l.trim(), Some(unquote(r.trim())), id),
+            None => (rest.trim(), None, id),
+        }
     };
 
     // A regex is one pattern unless written as a quoted list, so commas inside
@@ -1283,6 +1288,28 @@ pub fn parse_static_rule(line: &str, line_no: usize, source: &str) -> Result<Sta
         source: source.to_string(),
         examples: Vec::new(),
     })
+}
+
+fn starts_with_quote(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with('"') || t.starts_with('\'')
+}
+
+/// An unquoted `!regex` pattern may hold quote marks, like `["']`, so quotes
+/// count only after its ` -> `. The pattern ends at the first ` ->`; with no
+/// `->`, a last ` as <id>` is still split off.
+fn split_bare_regex(rest: &str) -> (&str, Option<String>, Option<String>) {
+    if let Some(pos) = rest.find(" ->") {
+        let (tail, id) = split_rule_id(&rest[pos + 3..]);
+        return (rest[..pos].trim(), Some(unquote(tail.trim())), id);
+    }
+    if let Some(pos) = rest.rfind(" as ") {
+        let (_, id) = split_rule_id(&rest[pos..]);
+        if id.is_some() {
+            return (rest[..pos].trim(), None, id);
+        }
+    }
+    (rest.trim(), None, None)
 }
 
 /// Turns `\\n`, `\\t`, `\\"`, `\\'` and `\\\\` in example code into the characters they stand for.
@@ -1539,6 +1566,25 @@ pub fn unquote(s: &str) -> String {
 /// (whitespace or line start before it, whitespace or line end after it), so
 /// `#[0-9a-f]` in a regex stays.
 fn strip_comment(line: &str) -> &str {
+    // In an unquoted `!regex` pattern quote marks are regex text, so only the
+    // part after ` ->` is read with quotes in mind.
+    if let Some(r) = line.trim_start().strip_prefix("!regex ") {
+        if !starts_with_quote(r) {
+            let base = line.len() - r.len();
+            if let Some(p) = r.find(" ->") {
+                let cut = base + p + 3;
+                return &line[..cut + strip_comment_plain(&line[cut..]).len()];
+            }
+            if let Some(p) = r.find(" # ") {
+                return &line[..base + p];
+            }
+            return r.strip_suffix(" #").map_or(line, |s| &line[..base + s.len()]);
+        }
+    }
+    strip_comment_plain(line)
+}
+
+fn strip_comment_plain(line: &str) -> &str {
     for (i, ch, outside) in scan(line) {
         if outside && ch == '#' {
             let prev_space = i == 0 || line[..i].ends_with(char::is_whitespace);
@@ -1714,6 +1760,20 @@ mod tests {
         let s = parse("on write if path in gen/**: exit\n");
         assert_eq!(s.hooks.len(), 1);
         validate_spec(&s).unwrap();
+    }
+
+    #[test]
+    fn bare_regex_may_hold_quote_marks() {
+        let spec = parse("layer s **/*.ts:\n  !regex key\\s*=\\s*[\"'] -> \"read it from the environment\" as hardcoded-key # note\n  !regex [\"']{3} as triple\n  !regex a\"b # c\n  !regex \"x\", \"y\" -> \"z\"\n");
+        let r = &spec.layers[0].rules;
+        assert_eq!(r[0].patterns, vec!["key\\s*=\\s*[\"']".to_string()]);
+        assert_eq!(r[0].replacement.as_deref(), Some("read it from the environment"));
+        assert_eq!(r[0].id.as_deref(), Some("hardcoded-key"));
+        assert_eq!(r[1].patterns, vec!["[\"']{3}".to_string()]);
+        assert_eq!(r[1].id.as_deref(), Some("triple"));
+        assert_eq!(r[2].patterns, vec!["a\"b".to_string()]);
+        assert_eq!(r[2].replacement, None);
+        assert_eq!(r[3].patterns, vec!["x".to_string(), "y".to_string()]);
     }
 
     #[test]

@@ -1,3 +1,20 @@
+# aspc 0.12.1
+
+Fixes for three problems found while writing docs/EXAMPLES.md.
+
+- **Quote marks in an unquoted `!regex`:** a pattern like `key\s*=\s*["']`
+  used to swallow the rest of its line, so the `->` fix and the `as` id were
+  lost. The pattern now ends at the first ` ->`, and quotes count only after
+  it. A trailing `# comment` is still stripped.
+- **No empty AGENTS.md block:** a spec with nothing for the agent to read (no
+  layers, rules, guides or cmds) no longer writes an empty block. `aspc init`
+  removes an old block instead, and doesn't add `@AGENTS.md` to CLAUDE.md.
+- **Catch-all layers and `uses`:** a layer that also holds the importing file
+  (like `layer secrets **/*.ts`) no longer counts as another layer, so `uses
+  none` stops flagging every import.
+- docs/EXAMPLES.md: example 5 now uses `uses none` and a quoted-mark regex, and
+  a new example 7 chains most of aspc in one spec.
+
 # aspc 0.12.0
 
 Rules can now test themselves, so a rule that quietly matches nothing is caught.

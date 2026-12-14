@@ -128,6 +128,23 @@ pub fn merge_claude_settings(existing: Value, spec: &Spec, spec_rel: &str) -> Re
     Ok(Value::Object(root))
 }
 
+/// Takes the managed block out of `text`, or returns None if it has none.
+fn remove_block(text: &str, begin: &str, end: &str) -> Option<String> {
+    let (b, e) = (text.find(begin)?, text.find(end)?);
+    if b > e {
+        return None;
+    }
+    let after = e + end.len();
+    let after = if text[after..].starts_with('\n') { after + 1 } else { after };
+    let before = text[..b].trim_end_matches('\n');
+    let rest = &text[after..];
+    Some(match (before.is_empty(), rest.is_empty()) {
+        (true, _) => rest.to_string(),
+        (false, true) => format!("{before}\n"),
+        (false, false) => format!("{before}\n\n{rest}"),
+    })
+}
+
 /// Replaces the managed block in `text`, or appends it.
 fn upsert_block(text: &str, begin: &str, end: &str, block: &str) -> String {
     if let (Some(b), Some(e)) = (text.find(begin), text.find(end)) {
@@ -239,8 +256,20 @@ pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>
     );
     let agents_path = root.join("AGENTS.md");
     let current = fs::read_to_string(&agents_path).unwrap_or_default();
-    fs::write(&agents_path, upsert_block(&current, BEGIN_MD, END_MD, &block)).map_err(|e| e.to_string())?;
-    written.push("AGENTS.md".into());
+    // A spec with no layers, rules or guides has nothing for the agent to read,
+    // so it gets no block, and an old block is taken out.
+    let has_block = !compiled.trim().is_empty();
+    if has_block {
+        fs::write(&agents_path, upsert_block(&current, BEGIN_MD, END_MD, &block)).map_err(|e| e.to_string())?;
+        written.push("AGENTS.md".into());
+    } else if let Some(rest) = remove_block(&current, BEGIN_MD, END_MD) {
+        if rest.trim().is_empty() {
+            fs::remove_file(&agents_path).map_err(|e| e.to_string())?;
+        } else {
+            fs::write(&agents_path, rest).map_err(|e| e.to_string())?;
+        }
+        written.push("AGENTS.md (block removed: no rules for the agent)".into());
+    }
 
     // 2b. CLAUDE.md: Claude Code reads CLAUDE.md, not AGENTS.md, so link them.
     let claude_md = root.join("CLAUDE.md");
@@ -248,7 +277,7 @@ pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    if !same_file {
+    if has_block && !same_file {
         let current = fs::read_to_string(&claude_md).unwrap_or_default();
         if let Some(updated) = link_agents_md(&current) {
             fs::write(&claude_md, updated).map_err(|e| e.to_string())?;
@@ -400,6 +429,10 @@ mod tests {
         assert_eq!(upsert_block("# Mine\n", BEGIN_MD, END_MD, &b), format!("# Mine\n\n{b}"));
         let old = format!("# Mine\n\n{BEGIN_MD}\nold\n{END_MD}\nmore\n");
         assert_eq!(upsert_block(&old, BEGIN_MD, END_MD, &b), format!("# Mine\n\n{b}more\n"));
+
+        assert_eq!(remove_block(&old, BEGIN_MD, END_MD).as_deref(), Some("# Mine\n\nmore\n"));
+        assert_eq!(remove_block(&b, BEGIN_MD, END_MD).as_deref(), Some(""));
+        assert_eq!(remove_block("# Mine\n", BEGIN_MD, END_MD), None);
 
         let block = format!("{BEGIN_SH}\naspc check\n{END_SH}\n");
         let lint = "#!/usr/bin/env sh\n. \"$(dirname -- \"$0\")/_/husky.sh\"\nexec npx lint-staged\n";

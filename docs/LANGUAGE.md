@@ -183,6 +183,9 @@ layer ui src/ui/**:
 ```
 
 - A layer can always import its own files and files in no layer.
+- A layer that also holds the importing file is shared ground, not another
+  layer. So a catch-all like `layer secrets **/*.ts` never makes `uses` flag
+  an import; only the other layers a file is in count.
 - `uses none` means no other layer.
 - Every name must be a real layer, and layers can't depend on each other in a
   loop (`a uses b`, `b uses a` is an error when the spec loads).
@@ -250,6 +253,10 @@ line by line. Use it for things that aren't code structure.
 layer features src/features/**:
   !regex "#[0-9a-fA-F]{3,8}" -> tokens.css
 ```
+
+An unquoted pattern is one regex and may hold quote marks, like
+`key\s*=\s*["']`. Its pattern ends at the first ` ->`, so a regex that
+contains ` ->` must be quoted. Quote marks after the `->` work as usual.
 
 ### lock
 
