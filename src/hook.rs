@@ -2026,11 +2026,25 @@ mod tests {
     fn agents_cannot_approve_themselves() {
         let (r, d) = root();
         let s = spec("");
-        for cmd in ["aspc approve 1a2b3c4d", "echo 1a2b3c4d 0 >> .aspc/approvals"] {
+        for cmd in [
+            "aspc approve 1a2b3c4d",
+            "echo 1a2b3c4d 0 >> .aspc/approvals",
+            "aspc >/dev/null approve 1a2b3c4d",
+            "aspc >'x;y' approve 1a2b3c4d",
+            "aspc 2>'a&b' approve 1a2b3c4d",
+        ] {
             let input = claude("PreToolUse", "Bash", json!({"command": cmd}));
             let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Claude, None).unwrap();
             if !architect_mode() {
                 assert!(out.contains("\"deny\""), "{cmd}: {out}");
+            }
+        }
+        // `aspc init` is a human's step too: the hook asks.
+        for cmd in ["aspc init", "aspc >/dev/null init", "aspc >'x;y' init", "aspc --spec 'a;b' init"] {
+            let input = claude("PreToolUse", "Bash", json!({"command": cmd}));
+            let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Claude, None).unwrap();
+            if !architect_mode() {
+                assert!(out.contains("\"ask\""), "{cmd}: {out}");
             }
         }
         let _ = std::fs::remove_dir_all(d);

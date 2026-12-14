@@ -433,8 +433,11 @@ permission settings, and the tool shows its own approval prompt:
   ask is left out when you deny anything for the same action (`shell`,
   `edit`, `read`, or a wildcard such as `sh*`), so it can't turn your `deny`
   into a prompt; aspc's hook handles that ask instead. One exception: a deny
-  of yours that is exactly the same as one aspc wrote is taken for aspc's and
-  replaced on the next `init`, so give your own a different resource. A
+  of yours that is exactly the same as one aspc wrote is taken for aspc's: the
+  next `init` removes it and writes it back only while the spec still has
+  that deny. If the spec dropped it, your deny is gone, and if the spec now
+  asks for it instead, you get a prompt rather than a deny. Give your own a
+  different resource to keep it. A
   `prefix *` shell rule also gets an entry for the bare command, and a path
   rule with no folder gets one for the file at the root. If any agent could
   have its own rules that allow the action (under `agent` or `agents` in the
