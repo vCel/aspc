@@ -1,0 +1,327 @@
+mod ast;
+mod checker;
+mod explain;
+mod exporter;
+mod hook;
+mod mcp;
+mod parser;
+mod paths;
+mod resolve;
+mod syntax;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "aspc", version, about = "Agent Spec — deterministic boundaries & runtime hooks")]
+struct Cli {
+    #[arg(long, default_value = "repo.aspc")]
+    spec: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HookFormat {
+    /// Claude Code's format when the input came from Claude Code, aspc's otherwise
+    Auto,
+    Claude,
+    Aspc,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run offline static checks (import, !import, !ast, !regex, lock, test)
+    Check {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Also list the breaks that `aspc-allow` comments allow
+        #[arg(long)]
+        exceptions: bool,
+    },
+    /// Report violations that are new since a base Git ref (for CI PR gates)
+    Diff {
+        #[arg(long, default_value = "main")]
+        base: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Judge with the working tree's spec and lockfile instead of the base's
+        #[arg(long)]
+        spec_from_head: bool,
+        /// Don't report changes to specs, .aspc/, .claude/ or git hooks
+        #[arg(long)]
+        allow_spec_change: bool,
+        /// Don't report new `aspc-allow` exceptions
+        #[arg(long)]
+        allow_exceptions: bool,
+    },
+    /// Record current violations in `.aspc/baseline` so only new ones fail
+    Baseline {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Only remove entries that are fixed; never add new ones
+        #[arg(long)]
+        prune: bool,
+    },
+    /// Capture current `lock` signatures into `.aspc/.lock`
+    Lock {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Emit a compact, deterministic rule block for Tier 1 prompt caching
+    Compile {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Evaluate `on <event>` rules against a JSON event payload on stdin
+    Hook {
+        event: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, value_enum, default_value = "auto")]
+        format: HookFormat,
+        /// Run `run` commands and report failures (otherwise they're only listed)
+        #[arg(long)]
+        exec_run: bool,
+        /// Seconds before a `run` command is stopped
+        #[arg(long, default_value_t = 300)]
+        run_timeout: u64,
+    },
+    /// Start stdio MCP server (`aspc_check`, `aspc_rules`) for hookless harnesses
+    Mcp {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Generate or update harness configs (.claude/settings.json, AGENTS.md, git pre-commit)
+    Init {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Explain one rule keyword (`uses`, `!ast`, ...), or list them all
+    Explain { keyword: Option<String> },
+}
+
+fn print_violations(vs: &[checker::Violation]) {
+    for v in vs {
+        println!("{}", v.render());
+    }
+}
+
+fn load(spec: &Path, root: &Path) -> Result<ast::Spec, ExitCode> {
+    parser::load_repo_spec(spec, root).map_err(|e| {
+        eprintln!("{e}");
+        ExitCode::from(2)
+    })
+}
+
+fn main() -> ExitCode {
+    let mut cli = Cli::parse();
+    if cli.spec.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            cli.spec = paths::clean(&cwd.join(&cli.spec));
+        }
+    }
+
+    match cli.command {
+        // Needs no spec, so it works even when repo.aspc doesn't load.
+        Commands::Explain { keyword } => match keyword {
+            None => {
+                print!("{}", explain::index());
+                ExitCode::SUCCESS
+            }
+            Some(k) => match explain::explain(&k) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(text) => {
+                    eprint!("{text}");
+                    ExitCode::from(2)
+                }
+            },
+        },
+        Commands::Check { root, exceptions } => {
+            let spec = match load(&cli.spec, &root) {
+                Ok(s) => s,
+                Err(c) => return c,
+            };
+            match checker::run_check_report(&spec, &root) {
+                Ok(checker::CheckReport { violations: vs, exceptions: ex, fixed }) => {
+                    if exceptions {
+                        for e in &ex {
+                            println!("{}", e.render_exception());
+                        }
+                    } else if !ex.is_empty() {
+                        eprintln!("note: {} rule breaks are allowed by `aspc-allow` comments; `aspc check --exceptions` lists them", ex.len());
+                    }
+                    if fixed > 0 {
+                        eprintln!("note: {fixed} baseline entries are fixed; run `aspc baseline --prune` to remove them");
+                    }
+                    if vs.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        print_violations(&vs);
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("check error: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::Baseline { root, prune } => {
+            let spec = match load(&cli.spec, &root) {
+                Ok(s) => s,
+                Err(c) => return c,
+            };
+            let result = if prune {
+                checker::prune_baseline(&spec, &root)
+                    .map(|(removed, left)| format!("removed {removed} fixed entries from .aspc/baseline; {left} left"))
+            } else {
+                checker::record_baseline(&spec, &root).map(|n| {
+                    format!("recorded {n} rule breaks in .aspc/baseline; only new ones fail from now on")
+                })
+            };
+            match result {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("baseline error: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::Diff {
+            base,
+            root,
+            spec_from_head,
+            allow_spec_change,
+            allow_exceptions,
+        } => {
+            let opts = checker::DiffOpts {
+                base,
+                spec_from_head,
+                allow_spec_change,
+                allow_exceptions,
+            };
+            match checker::run_diff(&cli.spec, &root, &opts) {
+                Ok(vs) if vs.is_empty() => ExitCode::SUCCESS,
+                Ok(vs) => {
+                    print_violations(&vs);
+                    ExitCode::from(1)
+                }
+                Err(e) => {
+                    eprintln!("diff error: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::Lock { root } => {
+            let spec = match load(&cli.spec, &root) {
+                Ok(s) => s,
+                Err(c) => return c,
+            };
+            match checker::write_lockfile(&spec, &root) {
+                Ok(count) => {
+                    println!("locked {count} signature(s) in .aspc/.lock");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("lock error: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::Compile { root } => match load(&cli.spec, &root) {
+            Ok(spec) => {
+                print!("{}", checker::compile_frozen(&spec));
+                ExitCode::SUCCESS
+            }
+            Err(c) => c,
+        },
+        Commands::Hook {
+            event,
+            root,
+            format,
+            exec_run,
+            run_timeout,
+        } => {
+            let mut input = String::new();
+            if let Err(e) = io::stdin().read_to_string(&mut input) {
+                eprintln!("aspc hook: cannot read stdin: {e}");
+                return ExitCode::from(2);
+            }
+            // A spec that doesn't load blocks (exit 2) rather than letting everything through.
+            let spec = match load(&cli.spec, &root) {
+                Ok(s) => s,
+                Err(c) => return c,
+            };
+            let format = match format {
+                HookFormat::Auto => hook::Format::Auto,
+                HookFormat::Claude => hook::Format::Claude,
+                HookFormat::Aspc => hook::Format::Aspc,
+            };
+            let rp = paths::RootPaths::new(&root);
+            let exec = exec_run.then(|| Duration::from_secs(run_timeout));
+            match hook::run_hook(&spec, &event, &input, &rp, format, exec) {
+                Ok((out, code)) => {
+                    if !out.is_empty() {
+                        println!("{out}");
+                    }
+                    ExitCode::from(code)
+                }
+                Err(e) => {
+                    eprintln!("aspc hook: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::Mcp { root } => match mcp::serve_stdio(&cli.spec, &root) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mcp error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Commands::Init { root } => {
+            let spec = match load(&cli.spec, &root) {
+                Ok(s) => s,
+                Err(c) => return c,
+            };
+            let rp = paths::RootPaths::new(&root);
+            let Some(spec_rel) = rp.inside(&cli.spec.to_string_lossy()) else {
+                eprintln!("init error: {} is outside --root", cli.spec.display());
+                return ExitCode::from(2);
+            };
+            match exporter::init_repo(&spec, &root, &spec_rel) {
+                Ok(files) => {
+                    for f in files {
+                        println!("updated {f}");
+                    }
+                    // Without these hooks, rules are only checked at commit and in CI,
+                    // so the agent can drift for a whole session first.
+                    let has = |ev: &str| spec.hooks.iter().any(|h| h.event == ev && h.scope.is_none());
+                    if !spec.layers.is_empty() && !(has("write") && has("turn_end")) {
+                        eprintln!(
+                            "tip: rules are only checked at commit until hooks check them while the agent works. \
+                             Add `on write:` with `if check_fail: deny` and `on turn_end:` with `check` \
+                             (docs/LANGUAGE.md, \"Recommended setup\")."
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("init error: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+    }
+}

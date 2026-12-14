@@ -1,0 +1,45 @@
+# Example GitHub Actions job: the gate an agent can't skip.
+# Copy to .github/workflows/aspc.yml in the repository that has repo.aspc.
+#
+# For it to be a real gate:
+#   1. Branch protection on the default branch requires the "aspc diff" check.
+#   2. CODEOWNERS sends spec changes to a human, for example:
+#        *.aspc     @your-team
+#        /.aspc/    @your-team
+#        /.claude/  @your-team
+#   3. A reviewer adds the label "aspc-spec-change" only after approving a change
+#      to the spec, the lockfile, the baseline or the agent settings.
+#   4. A reviewer adds the label "aspc-exception" only after approving each new
+#      `aspc-allow` comment that the job lists.
+name: aspc
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  aspc-diff:
+    name: aspc diff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # aspc diff needs the base branch's history
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Adjust to wherever aspc lives: a path in this repo, a git URL
+      # (cargo install --locked --git <url> aspc), or a prebuilt release binary.
+      - name: Install aspc
+        run: cargo install --locked --path tools/aspc
+
+      # Compares the PR with its base using the base branch's spec and lockfile,
+      # so a PR can't loosen the rules it is checked against.
+      - name: Check the PR against the base spec
+        run: >
+          aspc diff --base "origin/${{ github.base_ref }}"
+          ${{ contains(github.event.pull_request.labels.*.name, 'aspc-spec-change') && '--allow-spec-change' || '' }}
+          ${{ contains(github.event.pull_request.labels.*.name, 'aspc-exception') && '--allow-exceptions' || '' }}

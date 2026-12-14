@@ -1,0 +1,68 @@
+config:
+  model: sonnet
+  allow: Read, Grep, Glob
+  ask: "Bash(git push:*)"
+  deny: "Read(**/.env*)", "Edit(**/*.aspc)"
+  agents: reviewer
+  missing_agent: self
+  skills: release-notes
+  missing_skill: self
+cmds:
+  test: cargo test
+use packages/ui/src/primitives/** as primitives
+# Full syntax: docs/LANGUAGE.md. One keyword at a time: `aspc explain <keyword>`.
+# !ast takes JSX tags (<button), calls (fetch(), Rust macros (dbg!) and names (document.cookie).
+guide: "Write clear commit messages that say why, not just what."
+layer features packages/ui/src/features/**, not **/*.test.ts:
+  uses    primitives
+  !import @kobalte/core, motion -> primitives/*
+  # `as raw-elements` lets a human allow one break: `// aspc-allow raw-elements: why`.
+  !ast    <button, <dialog       -> primitives/* as raw-elements
+    # Self-tests: checked every time the spec loads (docs/LANGUAGE.md section 21).
+    fails tsx: "const A = () => <button>Pay</button>;"
+    passes tsx: "const A = () => <Button>Pay</Button>;"
+  !regex  #[0-9a-f]{3,8}         -> tokens.css
+  lock    "export function *", "export async function *", "export default function *"
+  test    tests/features.test.ts
+  guide: "Keep functions small and named for what they do."
+  # Generated code is exempt; components are measured in characters.
+  limit functions unless path in **/generated/**:
+    if type in tsx:
+      chars: 2400 -> "move parts into smaller components"
+      params: 5 -> "pass an options object instead"
+    else:
+      lines: 60 -> "split it into smaller functions"
+      params: 5 -> "pass an options object instead"
+  limit files:
+    if type in tsx:
+      chars: 12000
+    else:
+      lines: 400
+# Primitives may only depend on Solid, the headless libraries they wrap, and each other.
+layer primitives primitives, not **/*.test.ts:
+  uses    none
+  import  solid-js, @kobalte/core, motion, ./, ../ -> "ask before adding a dependency to primitives"
+rule classify(p) max 4:
+  if p in **/*.test.ts: return test
+  elif p in src-tauri/**: return native
+  else: return app
+on pre_tool:
+  if tool = playwright and not installed:
+    card.jit_install
+  if path not in features and tool != Read:
+    prompt "Double-check scope before editing outside features."
+on write:
+  if not path: exit
+  # Tell the agent at once which rules this edit broke, with their fixes.
+  elif check_fail:
+    deny
+  elif classify(path) = native:
+    agent.reviewer("Audit FFI boundary", path)
+  elif path in features:
+    [run test, skill.release-notes(path)]
+  else:
+    run test
+# Before the agent finishes a turn, the whole tree must pass `aspc check`.
+# This also catches files changed through Bash (sed, >), which no edit hook sees.
+on turn_end:
+  check

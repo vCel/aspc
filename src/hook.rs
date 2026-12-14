@@ -1,0 +1,1457 @@
+use crate::ast::{HookStmt, Spec};
+use crate::checker::{compile_frozen, path_glob, run_check, run_check_paths, LayerMatcher};
+use crate::parser::{parse_glob_list, parse_rule_call, split_outside_quotes, split_outside_quotes_once, split_raw_items, unquote};
+use crate::paths::{self, RootPaths};
+use globset::GlobBuilder;
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Tools whose permission rules are written as `Edit(...)` in Claude Code.
+const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// Tools covered by `Read(...)` rules.
+const READ_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
+/// Agent nesting depth at which `agent.*` actions stop spawning sub-agents.
+const MAX_AGENT_DEPTH: usize = 3;
+
+// ---------------------------------------------------------------------------
+// Event input
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+pub struct HookEvent {
+    /// aspc event name: `pre_tool`, `write`, `read`, `turn_end`, ...
+    pub event: String,
+    pub tool: Option<String>,
+    pub cmd: Option<String>,
+    /// Root-relative POSIX path when inside the root; cleaned absolute path otherwise.
+    pub path: Option<String>,
+    /// Content being written, when the harness sends it.
+    pub file: Option<String>,
+    /// Text an Edit or MultiEdit replaces (`old_string`), when sent.
+    pub replaced: Option<String>,
+    /// Override from a flat payload; computed from PATH when absent.
+    pub installed: Option<bool>,
+    /// Override from a flat payload; computed by checking `path` when absent.
+    pub check_fail: Option<bool>,
+    /// Sub-agent nesting depth, from `ASPC_AGENT_DEPTH` (never from the payload,
+    /// which an agent could shape).
+    pub depth: usize,
+    /// Claude Code's `hook_event_name`, when the payload came from Claude Code.
+    pub claude_event: Option<String>,
+    pub stop_hook_active: bool,
+}
+
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+impl HookEvent {
+    /// Parses Claude Code's hook payload (`hook_event_name`, `tool_name`,
+    /// `tool_input`, ...) or aspc's flat payload (`tool`, `cmd`, `path`, `file`).
+    /// Empty input means an event with no fields. Anything else that isn't a JSON
+    /// object is an error, so a broken harness never fails open.
+    pub fn from_json(text: &str, cli_event: &str, root: &RootPaths) -> Result<Self, String> {
+        let mut ev = HookEvent {
+            event: cli_event.to_string(),
+            depth: std::env::var("ASPC_AGENT_DEPTH")
+                .ok()
+                .and_then(|d| d.trim().parse().ok())
+                .unwrap_or(0),
+            ..Default::default()
+        };
+        if text.trim().is_empty() {
+            return Ok(ev);
+        }
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("hook input is not valid JSON: {e}"))?;
+        if !v.is_object() {
+            return Err("hook input must be a JSON object".into());
+        }
+
+        let raw_path;
+        if let Some(name) = str_field(&v, "hook_event_name") {
+            ev.claude_event = Some(name);
+            ev.tool = str_field(&v, "tool_name");
+            ev.stop_hook_active = v.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+            let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
+            ev.cmd = str_field(&input, "command");
+            raw_path = str_field(&input, "file_path")
+                .or_else(|| str_field(&input, "notebook_path"))
+                .or_else(|| str_field(&input, "path"));
+            ev.file = str_field(&input, "content")
+                .or_else(|| str_field(&input, "new_string"))
+                .or_else(|| str_field(&input, "new_source"))
+                .or_else(|| {
+                    input.get("edits").and_then(Value::as_array).map(|edits| {
+                        edits
+                            .iter()
+                            .filter_map(|e| e.get("new_string").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                });
+            ev.replaced = str_field(&input, "old_string").or_else(|| {
+                input.get("edits").and_then(Value::as_array).map(|edits| {
+                    edits
+                        .iter()
+                        .filter_map(|e| e.get("old_string").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            });
+        } else {
+            if let Some(e) = str_field(&v, "event").filter(|e| !e.is_empty()) {
+                ev.event = e;
+            }
+            ev.tool = str_field(&v, "tool");
+            ev.cmd = str_field(&v, "cmd");
+            raw_path = str_field(&v, "path");
+            ev.file = str_field(&v, "file");
+            ev.installed = v.get("installed").and_then(Value::as_bool);
+            ev.check_fail = v.get("check_fail").and_then(Value::as_bool);
+        }
+        ev.path = raw_path
+            .map(|p| paths::normalize_event_path(root, &p))
+            .filter(|p| !p.is_empty());
+        Ok(ev)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verdict
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Clone)]
+pub struct AgentCall {
+    pub agent: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct SkillCall {
+    pub skill: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct RunResult {
+    pub cmd: String,
+    pub ok: bool,
+    pub status: Option<i32>,
+    pub output_tail: String,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct HookVerdict {
+    pub decision: String, // "allow" | "ask" | "deny"
+    pub reasons: Vec<String>,
+    pub inject: Vec<String>,
+    pub prompts: Vec<String>,
+    pub run: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ran: Vec<RunResult>,
+    pub cards: Vec<String>,
+    pub agents: Vec<AgentCall>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillCall>,
+    pub violations: Vec<String>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl HookVerdict {
+    fn deny(&mut self, reason: impl Into<String>) {
+        self.decision = "deny".into();
+        self.reasons.push(reason.into());
+    }
+
+    fn ask(&mut self, reason: impl Into<String>) {
+        if self.decision != "deny" {
+            self.decision = "ask".into();
+        }
+        self.reasons.push(reason.into());
+    }
+
+    pub fn blocks(&self) -> bool {
+        self.decision == "deny" || !self.violations.is_empty() || !self.errors.is_empty()
+    }
+
+    /// Everything the agent should read: injected rules, prompts, cards, agents
+    /// and any `run` commands that weren't executed.
+    pub fn context_text(&self, include_runs: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        parts.extend(self.inject.iter().cloned());
+        parts.extend(self.prompts.iter().cloned());
+        for c in &self.cards {
+            parts.push(format!("Suggested action: {}", c.trim_start_matches("card.")));
+        }
+        for a in &self.agents {
+            if a.args.is_empty() {
+                parts.push(format!("Delegate to the `{}` sub-agent.", a.agent));
+            } else {
+                parts.push(format!("Delegate to the `{}` sub-agent: {}", a.agent, a.args.join(", ")));
+            }
+        }
+        for s in &self.skills {
+            if s.args.is_empty() {
+                parts.push(format!("Use the `{}` skill.", s.skill));
+            } else {
+                parts.push(format!("Use the `{}` skill: {}", s.skill, s.args.join(", ")));
+            }
+        }
+        if include_runs {
+            for r in &self.run {
+                parts.push(format!("Run `{r}` and fix any failures."));
+            }
+        }
+        parts.extend(self.warnings.iter().map(|w| format!("aspc warning: {w}")));
+        parts.join("\n\n")
+    }
+
+    /// Why this verdict blocks, for `permissionDecisionReason` / `reason`.
+    pub fn block_text(&self) -> String {
+        let mut parts: Vec<String> = self.reasons.clone();
+        parts.extend(self.errors.iter().cloned());
+        if !self.violations.is_empty() {
+            parts.push(format!(
+                "aspc violations:\n{}\n(`aspc explain <keyword>` explains a rule.)",
+                cap_lines(&self.violations)
+            ));
+        }
+        for r in self.ran.iter().filter(|r| !r.ok) {
+            parts.push(format!("`{}` failed:\n{}", r.cmd, r.output_tail));
+        }
+        parts.join("\n")
+    }
+}
+
+/// Most lines a hook sends the agent at once. A repo with old violations
+/// would otherwise put hundreds of lines into every turn.
+pub const MAX_LINES: usize = 20;
+
+/// The first `MAX_LINES` lines, then how many more there are.
+pub fn cap_lines(lines: &[String]) -> String {
+    if lines.len() <= MAX_LINES {
+        return lines.join("\n");
+    }
+    format!(
+        "{}\n... and {} more (`aspc check` lists them all)",
+        lines[..MAX_LINES].join("\n"),
+        lines.len() - MAX_LINES
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Permissions (Claude Code rule syntax)
+// ---------------------------------------------------------------------------
+
+fn split_perm(rule: &str) -> (&str, Option<&str>) {
+    match rule.find('(') {
+        Some(open) if rule.ends_with(')') => (rule[..open].trim(), Some(&rule[open + 1..rule.len() - 1])),
+        _ => (rule.trim(), None),
+    }
+}
+
+fn tool_covered(rule_tool: &str, tool: &str) -> bool {
+    if rule_tool == tool {
+        return true;
+    }
+    if (rule_tool == "Edit" || rule_tool == "Write") && EDIT_TOOLS.contains(&tool) {
+        return true;
+    }
+    rule_tool == "Read" && READ_TOOLS.contains(&tool)
+}
+
+fn loose_glob(pattern: &str, value: &str) -> bool {
+    GlobBuilder::new(pattern)
+        .build()
+        .map(|g| g.compile_matcher().is_match(value))
+        .unwrap_or(pattern == value)
+}
+
+/// One segment of a shell command (split on `&&`, `||`, `;`, `|`), so
+/// `cd x && git push` still meets `Bash(git push:*)`.
+fn cmd_segments(cmd: &str) -> Vec<String> {
+    let mut segs = vec![cmd.to_string()];
+    for sep in ["&&", "||", ";", "|", "\n"] {
+        segs = segs
+            .iter()
+            .flat_map(|s| s.split(sep).map(|x| x.trim().to_string()).collect::<Vec<_>>())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    segs
+}
+
+fn bash_arg_matches(arg: &str, cmd: &str) -> bool {
+    cmd_segments(cmd).iter().any(|seg| {
+        if let Some(prefix) = arg.strip_suffix(":*") {
+            seg == prefix || seg.starts_with(&format!("{prefix} "))
+        } else if arg.contains('*') {
+            loose_glob(arg, seg)
+        } else {
+            seg == arg
+        }
+    })
+}
+
+fn path_arg_matches(arg: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let pat = if let Some(abs) = arg.strip_prefix("//") {
+        format!("/{abs}")
+    } else if let Some(rel) = arg.strip_prefix('/') {
+        rel.to_string()
+    } else if let Some(rel) = arg.strip_prefix("./") {
+        rel.to_string()
+    } else if !arg.contains('/') {
+        format!("**/{arg}") // gitignore-style: a bare name matches at any depth
+    } else {
+        arg.to_string()
+    };
+    path_glob(&pat).is_ok_and(|m| m.is_match(path))
+}
+
+/// Does a Claude-style permission rule (`Bash(git push:*)`, `Edit(**/*.aspc)`,
+/// `Read(**/.env*)`, `WebFetch`) cover this event?
+pub fn perm_matches(rule: &str, ev: &HookEvent) -> bool {
+    let Some(tool) = ev.tool.as_deref() else {
+        return false;
+    };
+    let (rule_tool, arg) = split_perm(rule);
+    if !tool_covered(rule_tool, tool) {
+        return false;
+    }
+    let Some(arg) = arg.map(str::trim).filter(|a| !a.is_empty() && *a != "*") else {
+        return true;
+    };
+    if tool == "Bash" {
+        return ev.cmd.as_deref().is_some_and(|c| bash_arg_matches(arg, c));
+    }
+    if let Some(p) = ev.path.as_deref() {
+        return path_arg_matches(arg, p);
+    }
+    ev.cmd.as_deref().is_some_and(|c| loose_glob(arg, c))
+}
+
+// ---------------------------------------------------------------------------
+// Built-in guard: agents may not rewrite the rules that bind them
+// ---------------------------------------------------------------------------
+
+fn architect_mode() -> bool {
+    std::env::var("ASPC_ARCHITECT").is_ok_and(|v| v == "1")
+}
+
+fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
+    if architect_mode() {
+        return;
+    }
+    let tool = ev.tool.as_deref().unwrap_or("");
+    if EDIT_TOOLS.contains(&tool) {
+        if let Some(p) = ev.path.as_deref() {
+            if paths::is_protected(p) {
+                verdict.deny(format!(
+                    "`{p}` is protected by aspc (specs, lockfile, harness config and git hooks are edited by a human, with ASPC_ARCHITECT=1)"
+                ));
+            }
+        }
+        // Adding an exception is a human's call. Compare with what the edit
+        // replaces (or the file on disk, for a whole-file write), so keeping
+        // an existing `aspc-allow` doesn't ask.
+        let mark = format!("{} ", crate::checker::ALLOW_MARK);
+        let count = |t: &str| t.matches(&mark).count();
+        if let Some(new) = ev.file.as_deref() {
+            let before = match (&ev.replaced, ev.path.as_deref()) {
+                (Some(old), _) => count(old),
+                (None, Some(p)) => std::fs::read_to_string(root.join(p)).map(|t| count(&t)).unwrap_or(0),
+                (None, None) => 0,
+            };
+            if count(new) > before {
+                verdict.ask("this edit adds an `aspc-allow` exception; a human decides that");
+            }
+        }
+    }
+    if tool == "Bash" {
+        if let Some(cmd) = ev.cmd.as_deref() {
+            const WATCH: &[&str] = &["ASPC_ARCHITECT", "--no-verify", ".aspc", ".claude/", ".git/hooks", "core.hooksPath"];
+            if let Some(hit) = WATCH.iter().find(|w| cmd.contains(*w)) {
+                verdict.ask(format!("command touches aspc's own guard rails (`{hit}`)"));
+            } else if cmd.contains("aspc baseline") && !cmd.contains("--prune") {
+                // Recording a baseline accepts every current rule break.
+                verdict.ask("`aspc baseline` accepts every current rule break; a human decides that");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+/// A definition file for the sub-agent exists in one of the known places.
+pub fn agent_file_exists(name: &str, root: &Path) -> bool {
+    root.join(format!(".aspc/agents/{name}.aspc")).is_file()
+        || root.join(format!(".claude/agents/{name}.md")).is_file()
+        || root.join(format!(".cursor/agents/{name}.md")).is_file()
+}
+
+pub fn agent_exists(name: &str, spec: &Spec, root: &Path) -> bool {
+    spec.config.agents.iter().any(|a| a == name) || agent_file_exists(name, root)
+}
+
+/// A `SKILL.md` for the skill exists in the project or in the user's own
+/// skills folder (`~/.claude/skills`).
+pub fn skill_file_exists(name: &str, root: &Path) -> bool {
+    if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+        return false;
+    }
+    let rel = format!("{name}/SKILL.md");
+    root.join(".claude/skills").join(&rel).is_file()
+        || std::env::var_os("HOME")
+            .map(|h| Path::new(&h).join(".claude/skills").join(&rel).is_file())
+            .unwrap_or(false)
+}
+
+pub fn skill_exists(name: &str, spec: &Spec, root: &Path) -> bool {
+    spec.config.skills.iter().any(|s| s == name) || skill_file_exists(name, root)
+}
+
+/// Is the tool's executable available? Looks on PATH and in `node_modules/.bin`.
+/// For an MCP tool (`mcp__server__name`) it checks the server's name.
+pub fn tool_installed(tool: &str, root: &Path) -> bool {
+    let name = tool
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split("__").next())
+        .unwrap_or(tool)
+        .to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.push(root.join("node_modules/.bin"));
+    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+    dirs.iter()
+        .any(|d| exts.iter().any(|e| d.join(format!("{name}{e}")).is_file()))
+}
+
+enum Flow {
+    Continue,
+    Return(Option<String>),
+    /// `exit`: stop the current `on` block or rule; other blocks still run.
+    Exit,
+}
+
+#[derive(Clone)]
+struct Frame {
+    param: Option<String>,
+    arg: String,
+    /// Nested-spec folder the running block belongs to.
+    scope: Option<String>,
+    /// `path` as this frame sees it (relative to `scope`).
+    path: String,
+}
+
+struct Eval<'a> {
+    spec: &'a Spec,
+    root: &'a RootPaths,
+    ev: &'a HookEvent,
+    v: HookVerdict,
+    memo: HashMap<(String, String, String), Option<String>>,
+    in_progress: HashSet<(String, String, String)>,
+    depth: HashMap<String, usize>,
+    seen_injects: HashSet<String>,
+    check_fail: Option<bool>,
+    /// The edited file's violations, found by `check_fail`, for `deny` to report.
+    file_violations: Vec<String>,
+}
+
+pub fn eval_hook(spec: &Spec, ev: &HookEvent, root: &RootPaths) -> HookVerdict {
+    let mut e = Eval {
+        spec,
+        root,
+        ev,
+        v: HookVerdict {
+            decision: "allow".into(),
+            ..Default::default()
+        },
+        memo: HashMap::new(),
+        in_progress: HashSet::new(),
+        depth: HashMap::new(),
+        seen_injects: HashSet::new(),
+        check_fail: ev.check_fail,
+        file_violations: Vec::new(),
+    };
+
+    if ev.event == "pre_tool" {
+        guard(ev, &root.given, &mut e.v);
+        if let Some(r) = spec.config.deny.iter().find(|r| perm_matches(r, ev)) {
+            e.v.deny(format!("denied by aspc config rule `{r}`"));
+        } else if let Some(r) = spec.config.ask.iter().find(|r| perm_matches(r, ev)) {
+            e.v.ask(format!("aspc config asks before `{r}`"));
+        }
+    }
+
+    e.run_blocks(spec);
+    e.v
+}
+
+impl<'a> Eval<'a> {
+    fn run_blocks(&mut self, spec: &Spec) {
+        let full = self.ev.path.clone().unwrap_or_default();
+        for block in &spec.hooks {
+            if block.event != self.ev.event {
+                continue;
+            }
+            let path = match &block.scope {
+                None => full.clone(),
+                Some(scope) => match paths::strip_scope(&full, scope) {
+                    Some(p) => p.to_string(),
+                    None => continue, // a nested spec's hooks only see its own folder
+                },
+            };
+            let frame = Frame {
+                param: None,
+                arg: String::new(),
+                scope: block.scope.clone(),
+                path,
+            };
+            let _ = self.stmts(&block.stmts, &frame);
+        }
+    }
+
+    fn stmts(&mut self, stmts: &[HookStmt], f: &Frame) -> Flow {
+        for stmt in stmts {
+            let flow = match stmt {
+                HookStmt::Action { actions, .. } => self.actions(actions, f),
+                HookStmt::CondChain(branches) => {
+                    let mut flow = Flow::Continue;
+                    for b in branches {
+                        let hit = match &b.condition {
+                            Some(c) => self.condition(c, f),
+                            None => true,
+                        };
+                        if hit {
+                            flow = self.stmts(&b.body, f);
+                            break;
+                        }
+                    }
+                    flow
+                }
+            };
+            if !matches!(flow, Flow::Continue) {
+                return flow;
+            }
+        }
+        Flow::Continue
+    }
+
+    fn actions(&mut self, actions: &[String], f: &Frame) -> Flow {
+        for action in actions {
+            let a = action.trim();
+            if a == "exit" {
+                return Flow::Exit;
+            }
+            if a == "return" {
+                return Flow::Return(None);
+            }
+            if let Some(val) = a.strip_prefix("return ") {
+                return Flow::Return(Some(self.value(val.trim(), f)));
+            }
+            if let Some((callee, raw_arg)) = parse_rule_call(a) {
+                if self.spec.rules.contains_key(&callee) {
+                    let arg = self.arg_expr(&raw_arg, f);
+                    let _ = self.call_rule(&callee, &arg, f);
+                    continue;
+                }
+            }
+            self.apply(a, f);
+        }
+        Flow::Continue
+    }
+
+    fn call_rule(&mut self, name: &str, arg: &str, caller: &Frame) -> Option<String> {
+        let rule = self.spec.rules.get(name)?;
+        let key = (name.to_string(), arg.to_string(), caller.path.clone());
+        if let Some(r) = self.memo.get(&key) {
+            return r.clone();
+        }
+        let cur = *self.depth.get(name).unwrap_or(&0);
+        if cur >= rule.max_depth || self.in_progress.contains(&key) {
+            self.v.warnings.push(format!(
+                "rule `{name}` stopped at its max depth of {} (argument `{arg}`)",
+                rule.max_depth
+            ));
+            return None;
+        }
+        self.in_progress.insert(key.clone());
+        self.depth.insert(name.to_string(), cur + 1);
+
+        let mut frame = Frame {
+            param: rule.param.clone(),
+            arg: arg.to_string(),
+            scope: caller.scope.clone(),
+            path: caller.path.clone(),
+        };
+        if matches!(rule.param.as_deref(), Some("path") | Some("dir")) {
+            frame.path = arg.to_string();
+        }
+        let ret = match self.stmts(&rule.stmts, &frame) {
+            Flow::Return(v) => v,
+            _ => None,
+        };
+
+        self.depth.insert(name.to_string(), cur);
+        self.in_progress.remove(&key);
+        self.memo.insert(key, ret.clone());
+        ret
+    }
+
+    fn push_inject(&mut self, text: String) {
+        if !text.is_empty() && self.seen_injects.insert(text.clone()) {
+            self.v.inject.push(text);
+        }
+    }
+
+    fn apply(&mut self, a: &str, f: &Frame) {
+        match a {
+            "deny" => {
+                let p = self.field("path", f);
+                // After `check_fail`, say what is wrong, so the agent can fix it
+                // without running `aspc check` itself.
+                let reason = if !self.file_violations.is_empty() {
+                    format!("aspc rules broken in `{p}`:\n{}", cap_lines(&self.file_violations))
+                } else if p.is_empty() {
+                    "denied by an aspc hook".into()
+                } else {
+                    format!("denied by an aspc hook for `{p}`")
+                };
+                self.v.deny(reason);
+            }
+            "ask" => self.v.ask("an aspc hook asks for confirmation"),
+            "allow" => {}
+            // Whole-tree check. On `turn_end` it keeps the agent working while
+            // anything violates the spec, including files changed through Bash.
+            "check" => match run_check(self.spec, &self.root.given) {
+                Ok(vs) => {
+                    for v in vs {
+                        let line = v.render();
+                        if !self.v.violations.contains(&line) {
+                            self.v.violations.push(line);
+                        }
+                    }
+                }
+                Err(e) => self.v.errors.push(format!("check: {e}")),
+            },
+            _ if a.starts_with("prompt ") => {
+                let text = unquote(a.trim_start_matches("prompt ").trim());
+                self.v.prompts.push(text);
+            }
+            _ if a.len() >= 2 && ((a.starts_with('"') && a.ends_with('"')) || (a.starts_with('\'') && a.ends_with('\''))) => {
+                self.v.prompts.push(unquote(a));
+            }
+            _ if a.starts_with("inject ") => {
+                let target = a.trim_start_matches("inject ").trim();
+                if let Some(layer_name) = target.strip_prefix("layer.") {
+                    if let Some(layer) = self.spec.layers.iter().find(|l| l.name == layer_name) {
+                        let single = Spec { layers: vec![layer.clone()], ..Default::default() };
+                        self.push_inject(compile_frozen(&single));
+                    }
+                } else if let Some(snippet) = self.spec.snippets.get(target) {
+                    self.push_inject(snippet.clone());
+                }
+            }
+            _ if a.starts_with("load ") => self.load(a.trim_start_matches("load ").trim(), f),
+            _ if a.starts_with("run ") => {
+                let raw = unquote(a.trim_start_matches("run ").trim());
+                let cmd = self.spec.config.cmds.get(&raw).cloned().unwrap_or(raw);
+                self.v.run.push(cmd);
+            }
+            _ if a.starts_with("card.") => self.v.cards.push(a.to_string()),
+            _ if a.starts_with("agent.") => self.agent(a, f),
+            _ if a.starts_with("skill.") => self.skill(a, f),
+            other => self.v.errors.push(format!("unknown action `{other}`")),
+        }
+    }
+
+    fn load(&mut self, rest: &str, f: &Frame) {
+        let (wanted, raw_path) = match split_outside_quotes_once(rest, " from ") {
+            Some((s, p)) => (Some(split_raw_items(s.trim()).into_iter().map(|x| unquote(&x)).collect::<Vec<_>>()), unquote(p.trim())),
+            None => (None, unquote(rest)),
+        };
+        let rel = self.spec.aliases.get(&raw_path).cloned().unwrap_or(raw_path);
+        let Some(sub) = self.spec.lazy_specs.get(&rel) else {
+            self.v.errors.push(format!("`load {rel}`: spec was not preloaded"));
+            return;
+        };
+        match wanted {
+            Some(syms) => {
+                for sym in &syms {
+                    if let Some(layer) = sub.layers.iter().find(|l| &l.name == sym) {
+                        let single = Spec { layers: vec![layer.clone()], ..Default::default() };
+                        self.push_inject(compile_frozen(&single));
+                    } else if let Some(val) = sub.aliases.get(sym) {
+                        self.push_inject(format!("{sym}: {val}"));
+                    } else if let Some(snip) = sub.snippets.get(sym) {
+                        self.push_inject(snip.clone());
+                    }
+                }
+            }
+            None => {
+                self.push_inject(compile_frozen(sub));
+                let saved_scope = f.scope.clone();
+                for block in sub.hooks.iter().filter(|b| b.event == self.ev.event) {
+                    let frame = Frame { param: None, arg: String::new(), scope: saved_scope.clone(), path: f.path.clone() };
+                    let _ = self.stmts(&block.stmts, &frame);
+                }
+                if self.ev.event == "write" {
+                    if let Some(p) = self.ev.path.clone().filter(|p| !p.starts_with('/')) {
+                        match run_check_paths(sub, &self.root.given, &[p]) {
+                            Ok(vs) => self.v.violations.extend(vs.iter().map(|v| v.render())),
+                            Err(e) => self.v.errors.push(format!("load {rel}: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Splits `name(args) or fallback` into its parts, evaluating the args.
+    fn delegate_call<'x>(&mut self, rest: &'x str, f: &Frame) -> (String, Vec<String>, Option<&'x str>) {
+        let (call, fallback) = match split_outside_quotes_once(rest, " or ") {
+            Some((c, fb)) => (c.trim(), Some(fb.trim())),
+            None => (rest.trim(), None),
+        };
+        let (name, args) = match call.split_once('(') {
+            Some((n, raw)) => {
+                let inner = raw.strip_suffix(')').unwrap_or(raw).trim();
+                let args = if inner.is_empty() {
+                    Vec::new()
+                } else {
+                    split_raw_items(inner).iter().map(|x| self.value(x, f)).collect()
+                };
+                (n.trim().to_string(), args)
+            }
+            None => (call.to_string(), Vec::new()),
+        };
+        (name, args, fallback)
+    }
+
+    fn fallback(&mut self, fb: &str, f: &Frame) {
+        if let Some((callee, raw_arg)) = parse_rule_call(fb) {
+            if self.spec.rules.contains_key(&callee) {
+                let arg = self.arg_expr(&raw_arg, f);
+                let _ = self.call_rule(&callee, &arg, f);
+                return;
+            }
+        }
+        self.apply(fb, f);
+    }
+
+    fn skill(&mut self, a: &str, f: &Frame) {
+        let (name, args, fallback) = self.delegate_call(&a["skill.".len()..], f);
+        if skill_exists(&name, self.spec, &self.root.given) {
+            self.v.skills.push(SkillCall { skill: name, args });
+            return;
+        }
+        if let Some(fb) = fallback {
+            self.fallback(fb, f);
+            return;
+        }
+        match self.spec.config.missing_skill.as_deref().unwrap_or("self") {
+            "error" => {
+                self.v.deny(format!("unknown skill `{name}`"));
+                self.v.errors.push(format!("unknown skill `{name}`"));
+            }
+            "warn" => self.v.warnings.push(format!("skipped missing skill `{name}`")),
+            _ => {
+                let ctx = if args.is_empty() { String::new() } else { format!(" ({})", args.join(", ")) };
+                self.v.prompts.push(format!(
+                    "Skill `{name}` is unavailable; do the `{name}` task yourself{ctx}."
+                ));
+            }
+        }
+    }
+
+    fn agent(&mut self, a: &str, f: &Frame) {
+        let (name, args, fallback) = self.delegate_call(&a["agent.".len()..], f);
+
+        if self.ev.depth >= MAX_AGENT_DEPTH {
+            self.v.warnings.push(format!(
+                "skipped sub-agent `{name}`: already {} agents deep (ASPC_AGENT_DEPTH)",
+                self.ev.depth
+            ));
+            return;
+        }
+        if agent_exists(&name, self.spec, &self.root.given) {
+            self.v.agents.push(AgentCall { agent: name, args });
+            return;
+        }
+        if let Some(fb) = fallback {
+            self.fallback(fb, f);
+            return;
+        }
+        match self.spec.config.missing_agent.as_deref().unwrap_or("self") {
+            "error" => {
+                self.v.deny(format!("unknown agent `{name}`"));
+                self.v.errors.push(format!("unknown agent `{name}`"));
+            }
+            "warn" => self.v.warnings.push(format!("skipped missing agent `{name}`")),
+            _ => {
+                let ctx = if args.is_empty() { String::new() } else { format!(" ({})", args.join(", ")) };
+                self.v.prompts.push(format!(
+                    "Sub-agent `{name}` is unavailable; perform the `{name}` task yourself{ctx}."
+                ));
+            }
+        }
+    }
+
+    // -- conditions ---------------------------------------------------------
+
+    fn condition(&mut self, expr: &str, f: &Frame) -> bool {
+        let ors = split_outside_quotes(expr, " or ");
+        ors.iter().any(|o| {
+            split_outside_quotes(o.trim(), " and ")
+                .iter()
+                .all(|c| self.clause(c.trim(), f))
+        })
+    }
+
+    fn clause(&mut self, c: &str, f: &Frame) -> bool {
+        if let Some(inner) = c.strip_prefix("not ") {
+            return !self.clause(inner.trim(), f);
+        }
+        if let Some((l, r)) = split_outside_quotes_once(c, " not in ") {
+            return !self.in_expr(l.trim(), r.trim(), f);
+        }
+        if let Some((l, r)) = split_outside_quotes_once(c, " in ") {
+            return self.in_expr(l.trim(), r.trim(), f);
+        }
+        if let Some((l, r)) = split_outside_quotes_once(c, " != ") {
+            return self.value(l.trim(), f) != self.value(r.trim(), f);
+        }
+        for op in [" >= ", " <= ", " < ", " > "] {
+            if let Some((l, r)) = split_outside_quotes_once(c, op) {
+                let (a, b) = (self.value(l.trim(), f), self.value(r.trim(), f));
+                let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>()) else {
+                    return false;
+                };
+                return match op {
+                    " >= " => a >= b,
+                    " <= " => a <= b,
+                    " < " => a < b,
+                    _ => a > b,
+                };
+            }
+        }
+        if let Some((l, r)) = split_outside_quotes_once(c, " = ") {
+            return self.value(l.trim(), f) == self.value(r.trim(), f);
+        }
+        if let Some(inner) = c.strip_prefix("exists(").and_then(|s| s.strip_suffix(')')) {
+            let target = self.value(inner.trim(), f);
+            return self.exists(&target, f);
+        }
+        match c {
+            "installed" => self.ev.installed.unwrap_or_else(|| {
+                self.ev.tool.as_deref().is_some_and(|t| tool_installed(t, &self.root.given))
+            }),
+            "check_fail" => self.check_fail(),
+            "violations" => !self.v.violations.is_empty() || !self.file_violations.is_empty(),
+            _ => !self.value(c, f).is_empty(),
+        }
+    }
+
+    fn check_fail(&mut self) -> bool {
+        if let Some(cf) = self.check_fail {
+            return cf;
+        }
+        let res = match self.ev.path.as_deref().filter(|p| !p.starts_with('/')) {
+            Some(p) => match run_check_paths(self.spec, &self.root.given, &[p.to_string()]) {
+                Ok(vs) => {
+                    self.file_violations = vs.iter().map(|v| v.render()).collect();
+                    !vs.is_empty()
+                }
+                Err(e) => {
+                    self.v.errors.push(format!("check_fail: {e}"));
+                    true
+                }
+            },
+            None => false,
+        };
+        self.check_fail = Some(res);
+        res
+    }
+
+    /// `exists(x)` is relative to the block's folder and never looks outside the root.
+    fn exists(&self, target: &str, f: &Frame) -> bool {
+        if target.is_empty() {
+            return false;
+        }
+        let joined = match &f.scope {
+            Some(s) if !target.starts_with('/') => format!("{s}/{target}"),
+            _ => target.to_string(),
+        };
+        self.root
+            .inside(&joined)
+            .is_some_and(|rel| self.root.given.join(rel).exists())
+    }
+
+    /// `x in y`:
+    /// - `y` is a layer: `x` is matched against the layer's globs (root-relative);
+    /// - `y` is a `use ... as y` alias of globs: matched against those globs;
+    /// - `y` is a field (`path`, `cmd`, `tool`, `file`) or the rule's parameter:
+    ///   containment, or a regex when `x` is `/.../`;
+    /// - otherwise `y` is a glob list.
+    ///
+    /// An empty `x` is never "in" anything.
+    fn in_expr(&mut self, l: &str, r: &str, f: &Frame) -> bool {
+        let is_field = matches!(r, "path" | "cmd" | "tool" | "file") || f.param.as_deref() == Some(r);
+        if is_field {
+            let hay = self.value(r, f);
+            if l.len() > 2 && l.starts_with('/') && l.ends_with('/') {
+                return Regex::new(&l[1..l.len() - 1]).is_ok_and(|re| re.is_match(&hay));
+            }
+            let needle = self.value(l, f);
+            return !needle.is_empty() && hay.contains(&needle);
+        }
+
+        let needle = self.value(l, f);
+        if needle.is_empty() {
+            return false;
+        }
+        let path_like = !matches!(l, "cmd" | "tool" | "file");
+
+        if let Some(layer) = self.spec.layers.iter().find(|x| x.name == r) {
+            let full = self.root_relative(&needle, f);
+            return LayerMatcher::new(&layer.globs).is_ok_and(|m| m.matches(&full));
+        }
+        let globs = match self.spec.aliases.get(r) {
+            Some(alias) => parse_glob_list(alias),
+            None => parse_glob_list(r),
+        };
+        let needle = if path_like { self.normalize(&needle) } else { needle };
+        let mut positive = false;
+        for g in &globs {
+            let hit = if path_like {
+                path_glob(&g.pattern).is_ok_and(|m| m.is_match(&needle))
+            } else {
+                loose_glob(&g.pattern, &needle)
+            };
+            if hit {
+                if g.exclude {
+                    return false;
+                }
+                positive = true;
+            }
+        }
+        positive
+    }
+
+    fn normalize(&self, p: &str) -> String {
+        if p.starts_with('/') {
+            return p.to_string();
+        }
+        paths::to_posix(&paths::clean(Path::new(p)))
+    }
+
+    fn root_relative(&self, p: &str, f: &Frame) -> String {
+        let p = self.normalize(p);
+        match &f.scope {
+            Some(s) if !p.starts_with('/') => format!("{s}/{p}"),
+            _ => p,
+        }
+    }
+
+    // -- values -------------------------------------------------------------
+
+    fn field(&self, name: &str, f: &Frame) -> String {
+        match name {
+            "tool" => self.ev.tool.clone().unwrap_or_default(),
+            "cmd" => self.ev.cmd.clone().unwrap_or_default(),
+            "path" => f.path.clone(),
+            "file" => self.ev.file.clone().unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// A value: a rule call, the parameter, a field, `violations`, or a literal.
+    fn value(&mut self, token: &str, f: &Frame) -> String {
+        let token = token.trim();
+        if let Some((callee, raw_arg)) = parse_rule_call(token) {
+            if self.spec.rules.contains_key(&callee) {
+                let arg = self.arg_expr(&raw_arg, f);
+                return self.call_rule(&callee, &arg, f).unwrap_or_default();
+            }
+        }
+        if f.param.as_deref() == Some(token) {
+            return f.arg.clone();
+        }
+        match token {
+            "path" | "cmd" | "tool" | "file" => self.field(token, f),
+            "violations" => {
+                let mut all = self.v.violations.clone();
+                all.extend(self.file_violations.iter().filter(|l| !self.v.violations.contains(l)).cloned());
+                all.join("\n")
+            }
+            other => unquote(other),
+        }
+    }
+
+    /// A rule-call argument: a value, or `<value> + <n>` / `<value> - <n>`.
+    fn arg_expr(&mut self, expr: &str, f: &Frame) -> String {
+        for (op, sign) in [(" + ", 1i64), (" - ", -1i64)] {
+            if let Some((l, r)) = split_outside_quotes_once(expr, op) {
+                let a = self.value(l, f);
+                let b = self.value(r, f);
+                if let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>()) {
+                    return (a + sign * b).to_string();
+                }
+            }
+        }
+        if let Some((l, r)) = expr.split_once('+') {
+            let (a, b) = (self.value(l, f), self.value(r, f));
+            if let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>()) {
+                return (a + b).to_string();
+            }
+        }
+        self.value(expr, f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running `run` commands
+// ---------------------------------------------------------------------------
+
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
+    for cmd in verdict.run.clone() {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &cmd]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", &cmd]);
+            c
+        };
+        command
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let result = match command.spawn() {
+            Err(e) => RunResult { cmd: cmd.clone(), ok: false, status: None, output_tail: format!("could not start: {e}") },
+            Ok(mut child) => {
+                let mut out = child.stdout.take();
+                let mut err = child.stderr.take();
+                let t_out = std::thread::spawn(move || {
+                    let mut s = String::new();
+                    if let Some(o) = out.as_mut() {
+                        let _ = o.read_to_string(&mut s);
+                    }
+                    s
+                });
+                let t_err = std::thread::spawn(move || {
+                    let mut s = String::new();
+                    if let Some(e) = err.as_mut() {
+                        let _ = e.read_to_string(&mut s);
+                    }
+                    s
+                });
+                let start = Instant::now();
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Some(st),
+                        Ok(None) if start.elapsed() >= timeout => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break None;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(_) => break None,
+                    }
+                };
+                let text = format!("{}{}", t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default());
+                match status {
+                    Some(st) => RunResult { cmd: cmd.clone(), ok: st.success(), status: st.code(), output_tail: tail(&text, 30) },
+                    None => RunResult {
+                        cmd: cmd.clone(),
+                        ok: false,
+                        status: None,
+                        output_tail: format!("timed out after {}s\n{}", timeout.as_secs(), tail(&text, 30)),
+                    },
+                }
+            }
+        };
+        if !result.ok {
+            verdict.violations.push(format!("run `{}` failed", result.cmd));
+        }
+        verdict.ran.push(result);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Auto,
+    Claude,
+    Aspc,
+}
+
+/// Renders the verdict and picks the exit code.
+///
+/// Claude Code: exit 0 with JSON on stdout. PreToolUse gets
+/// `permissionDecision` deny/ask (allow is left to Claude's own permission
+/// rules); PostToolUse, Stop and UserPromptSubmit get `decision: block`; any
+/// context goes in `additionalContext`. A Stop hook never blocks twice in a row
+/// (`stop_hook_active`).
+///
+/// aspc format: the verdict as JSON, exit 1 when it blocks.
+pub fn render(verdict: &HookVerdict, ev: &HookEvent, format: Format) -> (String, u8) {
+    let claude = match format {
+        Format::Claude => true,
+        Format::Aspc => false,
+        Format::Auto => ev.claude_event.is_some(),
+    };
+    if !claude {
+        let text = serde_json::to_string_pretty(verdict).unwrap_or_default();
+        return (text, if verdict.blocks() { 1 } else { 0 });
+    }
+
+    let hook_event = ev.claude_event.clone().unwrap_or_else(|| match ev.event.as_str() {
+        "pre_tool" => "PreToolUse".into(),
+        "write" | "read" => "PostToolUse".into(),
+        "turn_end" => "Stop".into(),
+        other => other.to_string(),
+    });
+    let ran_any = !verdict.ran.is_empty();
+    let context = verdict.context_text(!ran_any);
+    let reason = verdict.block_text();
+    let mut out = serde_json::Map::new();
+
+    match hook_event.as_str() {
+        "PreToolUse" => {
+            let mut hso = json!({ "hookEventName": "PreToolUse" });
+            let decision = if verdict.blocks() { "deny" } else { verdict.decision.as_str() };
+            if decision == "deny" || decision == "ask" {
+                hso["permissionDecision"] = json!(decision);
+                hso["permissionDecisionReason"] = json!(if reason.is_empty() { "aspc".to_string() } else { reason });
+            }
+            if !context.is_empty() {
+                hso["additionalContext"] = json!(context);
+            }
+            if hso.as_object().is_some_and(|o| o.len() > 1) {
+                out.insert("hookSpecificOutput".into(), hso);
+            }
+        }
+        "Stop" | "SubagentStop" => {
+            if verdict.blocks() && !ev.stop_hook_active {
+                out.insert("decision".into(), json!("block"));
+                out.insert("reason".into(), json!(reason));
+            } else if !context.is_empty() || verdict.blocks() {
+                let msg = if verdict.blocks() { reason } else { context };
+                out.insert("systemMessage".into(), json!(msg));
+            }
+        }
+        _ => {
+            if verdict.blocks() {
+                out.insert("decision".into(), json!("block"));
+                out.insert("reason".into(), json!(reason));
+            }
+            if !context.is_empty() {
+                out.insert(
+                    "hookSpecificOutput".into(),
+                    json!({ "hookEventName": hook_event, "additionalContext": context }),
+                );
+            }
+        }
+    }
+    let text = if out.is_empty() { String::new() } else { Value::Object(out).to_string() };
+    (text, 0)
+}
+
+/// Reads stdin, evaluates, optionally runs `run` commands, renders.
+pub fn run_hook(
+    spec: &Spec,
+    cli_event: &str,
+    input: &str,
+    root: &RootPaths,
+    format: Format,
+    exec_run: Option<Duration>,
+) -> Result<(String, u8), String> {
+    let ev = HookEvent::from_json(input, cli_event, root)?;
+    let mut verdict = eval_hook(spec, &ev, root);
+    if let Some(timeout) = exec_run {
+        if !verdict.decision.eq("deny") {
+            exec_runs(&mut verdict, &root.given, timeout);
+        }
+    }
+    Ok(render(&verdict, &ev, format))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{parse_spec, validate_spec};
+
+    fn root() -> (RootPaths, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("aspc-hook-{}-{}", std::process::id(), rand_suffix()));
+        std::fs::create_dir_all(&d).unwrap();
+        (RootPaths::new(&d), d)
+    }
+
+    fn rand_suffix() -> u128 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    }
+
+    fn spec(src: &str) -> Spec {
+        let s = parse_spec(src, "repo.aspc").unwrap();
+        validate_spec(&s).unwrap();
+        s
+    }
+
+    fn claude(event: &str, tool: &str, input: Value) -> String {
+        json!({ "hook_event_name": event, "tool_name": tool, "tool_input": input }).to_string()
+    }
+
+    #[test]
+    fn deny_after_check_fail_names_the_broken_rules() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src/f")).unwrap();
+        // An unclosed `(` in a pattern must not swallow the `->` fix.
+        std::fs::write(d.join("src/f/A.tsx"), "export const A = () => fetch(\"/x\");\n").unwrap();
+        let s = spec("layer f src/f/**:\n  !ast <button, fetch( -> ui/Button\non write:\n  if check_fail:\n    deny\n");
+        let ev = HookEvent::from_json(&claude("PostToolUse", "Write", json!({"file_path": "src/f/A.tsx"})), "write", &r).unwrap();
+        let v = eval_hook(&s, &ev, &r);
+        assert!(v.blocks());
+        let reason = v.reasons.join("\n");
+        assert!(reason.contains("aspc rules broken in `src/f/A.tsx`"), "{reason}");
+        assert!(reason.contains("!ast fetch( -> use ui/Button"), "{reason}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn long_violation_lists_are_capped() {
+        let lines: Vec<String> = (0..25).map(|i| format!("v{i}")).collect();
+        let out = cap_lines(&lines);
+        assert_eq!(out.lines().count(), MAX_LINES + 1);
+        assert!(out.ends_with("... and 5 more (`aspc check` lists them all)"));
+        assert_eq!(cap_lines(&lines[..3]), "v0\nv1\nv2");
+    }
+
+    #[test]
+    fn skill_actions() {
+        let (r, d) = root();
+        let ev = HookEvent::from_json(&claude("PostToolUse", "Write", json!({"file_path": "src/a.ts"})), "write", &r).unwrap();
+
+        // Listed in config: the agent is told to use it, with arguments.
+        let s = spec("config:\n  skills: release-notes\non write:\n  skill.release-notes(\"draft\", path)\n");
+        let v = eval_hook(&s, &ev, &r);
+        assert_eq!(v.skills.len(), 1);
+        assert_eq!(v.skills[0].args, vec!["draft", "src/a.ts"]);
+        assert!(v.context_text(false).contains("Use the `release-notes` skill: draft, src/a.ts"));
+
+        // A SKILL.md in the project counts too.
+        std::fs::create_dir_all(d.join(".claude/skills/pdf")).unwrap();
+        std::fs::write(d.join(".claude/skills/pdf/SKILL.md"), "---\nname: pdf\n---\n").unwrap();
+        let s = spec("on write:\n  skill.pdf\n");
+        assert!(eval_hook(&s, &ev, &r).context_text(false).contains("Use the `pdf` skill."));
+
+        // Missing: default asks the agent to do the task itself.
+        let s = spec("on write:\n  skill.nope-xyz\n");
+        let v = eval_hook(&s, &ev, &r);
+        assert!(v.skills.is_empty());
+        assert!(v.prompts[0].contains("do the `nope-xyz` task yourself"));
+
+        // Missing with a fallback runs the fallback; `error` blocks.
+        let s = spec("on write:\n  skill.nope-xyz or prompt \"fallback\"\n");
+        assert_eq!(eval_hook(&s, &ev, &r).prompts, vec!["fallback"]);
+        let s = spec("config:\n  missing_skill: error\non write:\n  skill.nope-xyz\n");
+        assert!(eval_hook(&s, &ev, &r).blocks());
+
+        // Names can't climb out of the skills folder.
+        assert!(!skill_file_exists("../pdf", &d));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn claude_payload_and_permissions() {
+        let (r, d) = root();
+        let s = spec("config:\n  ask: \"Bash(git push:*)\"\n  deny: \"Read(**/.env*)\", \"Write(**/*.aspc)\"\n");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Bash", json!({"command": "cd x && git push origin main"})), "pre_tool", &r).unwrap();
+        assert_eq!(eval_hook(&s, &ev, &r).decision, "ask");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Bash", json!({"command": "git pushx"})), "pre_tool", &r).unwrap();
+        assert_eq!(eval_hook(&s, &ev, &r).decision, "allow");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Read", json!({"file_path": "config/.env.local"})), "pre_tool", &r).unwrap();
+        assert_eq!(eval_hook(&s, &ev, &r).decision, "deny");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Grep", json!({"path": ".env"})), "pre_tool", &r).unwrap();
+        assert_eq!(eval_hook(&s, &ev, &r).decision, "deny");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn claude_output_shapes() {
+        let (r, d) = root();
+        let s = spec("on pre_tool:\n  if path in secrets/**: deny\n");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Read", json!({"file_path": "./secrets/k"})), "pre_tool", &r).unwrap();
+        let v = eval_hook(&s, &ev, &r);
+        let (out, code) = render(&v, &ev, Format::Auto);
+        assert_eq!(code, 0);
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["hookSpecificOutput"]["permissionDecision"], "deny");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Read", json!({"file_path": "src/x"})), "pre_tool", &r).unwrap();
+        let (out, _) = render(&eval_hook(&s, &ev, &r), &ev, Format::Auto);
+        assert_eq!(out, "", "allow leaves the decision to Claude");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn absolute_paths_are_normalized() {
+        let (r, d) = root();
+        let s = spec("rule classify(p) max 4:\n  if p in src-tauri/**: return native\n  else: return app\non write:\n  if classify(path) = native: prompt native\n");
+        let abs = format!("{}/src-tauri/a.rs", d.display());
+        let ev = HookEvent::from_json(&claude("PostToolUse", "Write", json!({"file_path": abs})), "write", &r).unwrap();
+        assert_eq!(ev.path.as_deref(), Some("src-tauri/a.rs"));
+        assert_eq!(eval_hook(&s, &ev, &r).prompts, vec!["native"]);
+        let outside = HookEvent::from_json(&claude("PostToolUse", "Write", json!({"file_path": "../src-tauri/a.rs"})), "write", &r).unwrap();
+        assert!(eval_hook(&s, &outside, &r).prompts.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn bad_json_is_an_error_and_depth_comes_from_env() {
+        let (r, d) = root();
+        assert!(HookEvent::from_json("{not json", "pre_tool", &r).is_err());
+        assert!(HookEvent::from_json("[]", "pre_tool", &r).is_err());
+        let ev = HookEvent::from_json("{\"depth\": 3}", "pre_tool", &r).unwrap();
+        assert_eq!(ev.depth, 0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn nested_if_and_exit_scope() {
+        let (r, d) = root();
+        let s = spec("on pre_tool:\n  if tool = Read:\n    if path in secret/**:\n      deny\n  exit\non pre_tool:\n  prompt second block runs\n");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Read", json!({"file_path": "src/a"})), "pre_tool", &r).unwrap();
+        let v = eval_hook(&s, &ev, &r);
+        assert_eq!(v.decision, "allow");
+        assert_eq!(v.prompts, vec!["second block runs"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn in_operator_semantics() {
+        let (r, d) = root();
+        let s = spec("use src/** as app\non pre_tool:\n  if path in src/main.rs: deny\n  if path in app: prompt in-app\n  if path in src/*.ts: prompt shallow\n");
+        let bash = HookEvent::from_json(&claude("PreToolUse", "Bash", json!({"command": "ls"})), "pre_tool", &r).unwrap();
+        let v = eval_hook(&s, &bash, &r);
+        assert_eq!(v.decision, "allow");
+        assert!(v.prompts.is_empty());
+        let main = HookEvent::from_json(&claude("PreToolUse", "Read", json!({"file_path": "main.rs"})), "pre_tool", &r).unwrap();
+        assert_eq!(eval_hook(&s, &main, &r).decision, "allow");
+        let deep = HookEvent::from_json(&claude("PreToolUse", "Read", json!({"file_path": "src/deep/x.ts"})), "pre_tool", &r).unwrap();
+        assert_eq!(eval_hook(&s, &deep, &r).prompts, vec!["in-app"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn recursion_returns_values() {
+        let (r, d) = root();
+        let s = spec("rule count(n) max 10:\n  if n < 3: return count(n + 1)\n  else: return n\non pre_tool:\n  if count(0) = 3: prompt three\n");
+        let ev = HookEvent::from_json("{}", "pre_tool", &r).unwrap();
+        assert_eq!(eval_hook(&s, &ev, &r).prompts, vec!["three"]);
+        let s = spec("rule loop(n) max 2:\n  return loop(n)\non pre_tool:\n  loop(1)\n");
+        let v = eval_hook(&s, &ev, &r);
+        assert!(v.warnings.iter().any(|w| w.contains("max depth")));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn guard_protects_specs() {
+        let (r, d) = root();
+        let s = spec("");
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Edit", json!({"file_path": "sub/repo.aspc"})), "pre_tool", &r).unwrap();
+        if !architect_mode() {
+            assert_eq!(eval_hook(&s, &ev, &r).decision, "deny");
+        }
+        let ev = HookEvent::from_json(&claude("PreToolUse", "Bash", json!({"command": "git commit --no-verify"})), "pre_tool", &r).unwrap();
+        if !architect_mode() {
+            assert_eq!(eval_hook(&s, &ev, &r).decision, "ask");
+        }
+        // Adding an `aspc-allow` asks; keeping one that is already there doesn't.
+        let edit = |old: &str, new: &str| {
+            HookEvent::from_json(
+                &claude("PreToolUse", "Edit", json!({"file_path": "src/a.ts", "old_string": old, "new_string": new})),
+                "pre_tool",
+                &r,
+            )
+            .unwrap()
+        };
+        if !architect_mode() {
+            assert_eq!(eval_hook(&s, &edit("x", "// aspc-allow raw: why\nx"), &r).decision, "ask");
+        }
+        assert_ne!(eval_hook(&s, &edit("// aspc-allow raw: why\nx", "// aspc-allow raw: why\ny"), &r).decision, "ask");
+        // Recording a baseline accepts every break, so it asks; pruning doesn't.
+        let bash = |c: &str| HookEvent::from_json(&claude("PreToolUse", "Bash", json!({"command": c})), "pre_tool", &r).unwrap();
+        if !architect_mode() {
+            assert_eq!(eval_hook(&s, &bash("aspc baseline"), &r).decision, "ask");
+        }
+        assert_ne!(eval_hook(&s, &bash("aspc baseline --prune"), &r).decision, "ask");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn exec_run_reports_failures() {
+        let (r, d) = root();
+        let s = spec("cmds:\n  bad: \"echo boom; exit 3\"\non write:\n  run bad\n");
+        let input = claude("PostToolUse", "Write", json!({"file_path": "a.txt"}));
+        let (out, code) = run_hook(&s, "write", &input, &r, Format::Auto, Some(Duration::from_secs(10))).unwrap();
+        assert_eq!(code, 0);
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["decision"], "block");
+        assert!(j["reason"].as_str().unwrap().contains("boom"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn turn_end_check_blocks_until_clean() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "// fine\nTODO\n").unwrap();
+        let s = spec("layer app src/**:\n  !regex TODO -> an issue link\non turn_end:\n  check\n");
+        let input = json!({"hook_event_name": "Stop", "stop_hook_active": false}).to_string();
+        let (out, code) = run_hook(&s, "turn_end", &input, &r, Format::Auto, None).unwrap();
+        assert_eq!(code, 0);
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["decision"], "block");
+        assert!(j["reason"].as_str().unwrap().contains("src/a.ts:2 [app] !regex TODO"));
+        std::fs::write(d.join("src/a.ts"), "// fine\n").unwrap();
+        let (out, _) = run_hook(&s, "turn_end", &input, &r, Format::Auto, None).unwrap();
+        assert_eq!(out, "");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn stop_hook_does_not_loop() {
+        let (r, d) = root();
+        let s = spec("on turn_end:\n  deny\n");
+        let input = json!({"hook_event_name": "Stop", "stop_hook_active": true}).to_string();
+        let (out, _) = run_hook(&s, "turn_end", &input, &r, Format::Auto, None).unwrap();
+        assert!(!out.contains("\"block\""));
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
