@@ -1206,8 +1206,13 @@ fn kill_tree(child: &mut std::process::Child) {
         }
         if let Ok(pid) = i32::try_from(child.id()) {
             // SAFETY: kill(2) takes plain integers and touches no memory.
-            unsafe {
-                kill(-pid, 9);
+            // ESRCH means the group is already gone, which is fine.
+            let err = (unsafe { kill(-pid, 9) } != 0).then(std::io::Error::last_os_error);
+            if let Some(e) = err.filter(|e| e.raw_os_error() != Some(3)) {
+                eprintln!(
+                    "warning: couldn't stop the commands started by pid {pid} ({}); only the command itself is stopped",
+                    e
+                );
             }
         }
     }
