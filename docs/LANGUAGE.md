@@ -425,8 +425,16 @@ permission settings, and the tool shows its own approval prompt:
   entries. aspc's entries go last, so they win over a broad `allow` of yours,
   and `init` replaces its own entries each time instead of adding more. An
   ask is left out when you deny anything for the same action (`shell`,
-  `edit`, `read`), so it can't turn your `deny` into a prompt; aspc's hook
-  handles that ask instead. A settings file init can't read is left alone. Path
+  `edit`, `read`, or a wildcard such as `sh*`), so it can't turn your `deny`
+  into a prompt; aspc's hook handles that ask instead. One exception: a deny
+  of yours that is exactly the same as one aspc wrote is taken for aspc's and
+  replaced on the next `init`, so give your own a different resource. A
+  `prefix *` shell rule also gets an entry for the bare command. The hook
+  hands an ask to OpenCode or Codex only while their settings still hold it,
+  with nothing of yours after it; otherwise `aspc approve` is used. A settings
+  file init can't read is left alone, and what aspc wrote there stays
+  recorded so a later `init` can take it out. `aspc init` itself is a human's
+  step: the hook asks before an agent runs it. Path
   rules convert when they match at any depth (`Edit(**/*.lock)`,
   `Read(.env)`). This is OpenCode's current permissions format; older
   versions used a `permission` object instead.
