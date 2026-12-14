@@ -1,4 +1,4 @@
-# The aspc language (v0.11)
+# The aspc language (v0.12)
 
 aspc reads one spec file, `repo.aspc`, and turns it into three things:
 
