@@ -110,6 +110,10 @@ fn opencode_values(rule: &str, decision: &str) -> Vec<Value> {
     if let Some(bare) = resource.strip_suffix(" *").filter(|_| action == "shell") {
         out.push(json!({ "action": action, "resource": bare, "effect": decision }));
     }
+    // `**/x` needs a `/` before `x`, so a file at the root gets its own entry.
+    if let Some(at_root) = resource.strip_prefix("**/").filter(|_| action != "shell") {
+        out.push(json!({ "action": action, "resource": at_root, "effect": decision }));
+    }
     out.push(json!({ "action": action, "resource": resource, "effect": decision }));
     out
 }
@@ -281,6 +285,40 @@ pub fn write_native(
     Ok(written)
 }
 
+/// Does any agent in the OpenCode config have its own rules that could allow
+/// `action`? An agent whose rules aren't in the list format counts as yes.
+fn agents_may_allow(cfg: &Value, action: &str) -> bool {
+    let Some(agents) = cfg.get("agent").and_then(Value::as_object) else { return false };
+    agents.values().any(|a| {
+        if a.get("permission").is_some() {
+            return true;
+        }
+        match a.get("permissions") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(list)) => list.iter().any(|e| {
+                let act = e.get("action").and_then(Value::as_str).unwrap_or("*");
+                glob_match(act, action) && e.get("effect").and_then(Value::as_str) == Some("allow")
+            }),
+            Some(_) => true,
+        }
+    })
+}
+
+/// Has the Codex session that sent this call loaded aspc's rules? Codex reads
+/// them at session start, so the session's transcript must be newer than the
+/// rules file. Without a transcript to compare, the answer is no.
+pub fn codex_rules_loaded(root: &Path, transcript: Option<&str>) -> bool {
+    let Some(t) = transcript else { return false };
+    let when = |p: &Path| fs::metadata(p).ok().and_then(|m| m.created().or_else(|_| m.modified()).ok());
+    let (Some(rules), Some(started)) = (
+        fs::metadata(root.join(CODEX_RULES)).ok().and_then(|m| m.modified().ok()),
+        when(Path::new(t)),
+    ) else {
+        return false;
+    };
+    rules < started
+}
+
 /// Will this tool prompt for this ask rule itself, because init copied it
 /// into the tool's own settings? `tool` is "codex" or "opencode".
 /// The record alone isn't enough: the tool's settings must still hold the
@@ -297,13 +335,17 @@ pub fn covers(root: &Path, tool: &str, rule: &str) -> bool {
         }),
         "opencode" => {
             let rel = if root.join("opencode.jsonc").exists() { "opencode.jsonc" } else { "opencode.json" };
-            let Some(list) = fs::read_to_string(root.join(rel))
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v.get("permissions").and_then(Value::as_array).cloned())
+            let Some(cfg) = fs::read_to_string(root.join(rel)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
             else {
                 return false;
             };
+            let Some(list) = cfg.get("permissions").and_then(Value::as_array).cloned() else { return false };
+            // An agent's own rules come after these and the hook doesn't know
+            // which agent runs, so any agent rule that could allow the action
+            // ends the cover.
+            if agents_may_allow(&cfg, opencode_entry(rule).map_or("", |(a, _)| a)) {
+                return false;
+            }
             let ours = record_list(&rec, "opencode_entries");
             let wanted = opencode_values(rule, "ask");
             !wanted.is_empty()
@@ -394,6 +436,33 @@ mod tests {
         fs::write(dir.join("opencode.json"), json!({ "permissions": list }).to_string()).unwrap();
         fs::remove_file(dir.join(CODEX_RULES)).unwrap();
         assert!(!covers(&dir, "codex", &asks[0]) && !covers(&dir, "opencode", &asks[0]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_files_agents_and_codex_sessions() {
+        let dir = std::env::temp_dir().join(format!("aspc-native-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asks = vec!["Read(secret.txt)".to_string(), "Bash(git push:*)".to_string()];
+        write_native(&dir, "MARK", &asks, &[], true, true).unwrap();
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+        let list = cfg["permissions"].as_array().unwrap();
+        assert!(list.iter().any(|e| e["resource"] == "secret.txt") && list.iter().any(|e| e["resource"] == "**/secret.txt"));
+        assert!(covers(&dir, "opencode", &asks[1]));
+        // A custom agent that allows shell commands could win over the ask.
+        let mut with_agent = cfg.clone();
+        with_agent["agent"] = json!({ "ship": { "permissions": [{ "action": "shell", "resource": "git push *", "effect": "allow" }] } });
+        fs::write(dir.join("opencode.json"), with_agent.to_string()).unwrap();
+        assert!(!covers(&dir, "opencode", &asks[1]));
+        assert!(covers(&dir, "opencode", &asks[0]));
+        // A Codex session is trusted only when it started after the rules.
+        assert!(!codex_rules_loaded(&dir, None));
+        let older = dir.join("old.jsonl");
+        assert!(!codex_rules_loaded(&dir, older.to_str()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&older, "").unwrap();
+        assert!(codex_rules_loaded(&dir, older.to_str()));
         let _ = fs::remove_dir_all(&dir);
     }
 
