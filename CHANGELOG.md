@@ -1,3 +1,84 @@
+# aspc 0.13.0
+
+aspc's hooks now work in Codex, Z Code, Cline, Antigravity and OpenCode, not
+only Claude Code.
+
+## Added
+- `targets:` in `config`: `claude`, `codex`, `zcode`, `cline`, `antigravity`,
+  `opencode` or `all` (default `claude`). `aspc init` writes each tool's hook
+  settings: `.codex/hooks.json`, `.zcode/config.json`,
+  `.clinerules/hooks/*`, `.agents/hooks.json` and `.opencode/plugins/aspc.js`,
+  keeping hooks that aren't aspc's.
+- `.aspc/hook.sh <tool> <event>`: the one script every tool's hook calls. It
+  runs `aspc hook` from the project root.
+- `aspc hook` reads each tool's payload (Codex and Z Code share Claude Code's;
+  Cline's `hookName`; Antigravity's `hookEventName` and `toolCall`) and replies
+  in its format with `--format codex|zcode|cline|antigravity|opencode`.
+- Tool names are mapped to Claude Code's (`execute_command`, `run_command`,
+  `bash` become `Bash`; `write_to_file`, `write_file`, `write` become `Write`;
+  `replace_in_file`, `edit_file`, `apply_patch`, `edit` become `Edit`), so one
+  spec's rules mean the same in every tool.
+- The event `post_tool` becomes `write` or `read` by the tool that ran, for
+  tools with one hook after every tool call.
+
+## Changed
+- A Codex patch that changes several files is checked file by file, and is
+  denied if any of them is protected.
+- `init` copies `config: ask:` and `deny:` rules into Codex's and OpenCode's
+  own permission settings (`.codex/rules/aspc.rules`, and `permissions` in
+  `opencode.json`), so those tools show their own approval prompt. aspc's
+  OpenCode entries go last and are replaced on each `init`; the user's own are
+  kept. `.aspc/native.json` records what was copied, and the hook lets those
+  asks through to the tool's prompt.
+- Where the tool can't show its own prompt (Cline, and asks that Codex's and
+  OpenCode's settings can't express), an ask refuses the call with a code. The user runs `aspc approve <code>` and the
+  agent's next try of that exact action goes through once, within 15 minutes.
+  Agents can't run `aspc approve` or edit `.aspc/approvals` themselves.
+- Cline is checked when it tries to finish a task (`attempt_completion`) and
+  sent back once when rules still fail, like Stop in the other tools. `init`
+  writes Cline's `PreToolUse` hook whenever `turn_end` is used.
+- `init` writes `.aspc/.gitignore` so approvals stay out of git.
+- `opencode.json` and `opencode.jsonc` are protected from agent edits too.
+- The other tools' hook settings are protected like `.claude/`: agents can't
+  edit them, Bash commands that mention them ask first, and the pre-commit
+  hook blocks commits that change them. The pre-commit check now also matches
+  these paths in a subfolder.
+- `CLAUDE.md` gets the `@AGENTS.md` line only when Claude Code is a target.
+
+- Review fixes: an approval code covers the exact edit text and the task, so a
+  changed edit needs a new approval; `.aspc/approvals` is locked while it is
+  read and rewritten, and an approval only counts once it has been removed;
+  `aspc approve` is refused with extra spaces, options or a path too.
+- Each file in a Codex patch is checked with its own text, so a rule about
+  one file, or a new `aspc-allow` in one file, isn't hidden by another file.
+- Settings folders (`.codex/`, `.clinerules/hooks/`, `opencode.json`, ...) are
+  protected at any depth, for projects below the repository root, in hooks and
+  in `aspc diff`.
+- A timed-out `run` command is stopped with everything it started, and the
+  hook replies on time even if a background program keeps its output open.
+- Cline: "sent back once" is kept per task, and counts failing `run` commands.
+- `init` keeps your own hooks that share a group with aspc's, won't overwrite a
+  settings file it can't read, removes Cline hooks it wrote for events no
+  longer used, and adds a line break before new `.gitignore` lines.
+- OpenCode: notes from the check before a tool call reach the agent with the
+  call's result, and a send-back that fails to reach OpenCode is tried again.
+
+## Docs
+- README: a Numbers section with measured check and hook times, the size of
+  the AGENTS.md block against plain AGENTS.md rules, and the binary size.
+  `bench/speed.py` and `bench/sizes.py` rerun the measurements.
+- docs/GETTING_STARTED.md: install, a first spec, `aspc init` for each tool,
+  turning hooks on in each tool, what runs automatically, and the CI gate.
+
+## Not yet
+- These tools' payloads and replies follow their hook docs and are covered by
+  tests, but haven't been run inside each tool yet.
+- That Cline's `PreToolUse` hook sees `attempt_completion` comes from how its
+  tools work, not from its hook docs; `TaskComplete` feedback stays as a
+  fallback.
+- The generated `.codex/rules/aspc.rules` follows Codex's rules docs but
+  hasn't been run through `codex execpolicy check`.
+
 # aspc 0.12.1
 
 Fixes for three problems found while writing docs/EXAMPLES.md.

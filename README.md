@@ -33,9 +33,10 @@ if the file still breaks it.
   `!ast`, `!regex`), which layers may use which (`uses`), function and file
   size (`limit`), locked signatures (`lock`) and required tests (`test`).
   Code is parsed with tree-sitter for JS, TS, TSX, Rust and Python.
-- **Enforces while the agent works**: `aspc init` writes Claude Code hooks
-  and permissions to `.claude/settings.json`, so breaks are reported after
-  each edit and at the end of each turn.
+- **Enforces while the agent works**: `aspc init` writes hooks for Claude
+  Code, Codex, Z Code, Cline, Antigravity and OpenCode (`targets:` picks
+  them), so breaks are reported after each edit and at the end of each turn.
+  One spec works in all of them.
 - **Keeps agent context small**: `aspc init` writes the rules once into a
   block in `AGENTS.md` (linked from `CLAUDE.md`). Hooks send nothing while the
   code follows the rules, and `aspc explain <keyword>` explains one keyword
@@ -48,6 +49,11 @@ if the file still breaks it.
   `// aspc-allow <id>: reason`, and CI lists every new one.
 - **Tests its own rules**: `fails:` and `passes:` examples under a rule run
   every time the spec loads.
+
+## Get started
+
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) walks through install, a
+first spec, `aspc init` for each tool, and what then runs automatically.
 
 ## Install
 
@@ -63,12 +69,18 @@ cargo install --path .
 ```sh
 aspc check                # check the repo against repo.aspc
 aspc baseline             # in an existing repo: accept today's breaks
-aspc init                 # write AGENTS.md, CLAUDE.md, .claude/settings.json, pre-commit hook
+aspc init                 # write AGENTS.md, hook settings for each tool, pre-commit hook
 aspc explain              # list keywords; `aspc explain uses` for one
 aspc diff --base main     # in CI: fail on new breaks only
 ```
 
-Run `aspc init` again after you change `repo.aspc`.
+Run `aspc init` again after you change `repo.aspc`. To set up tools other
+than Claude Code, add them to `config`:
+
+```aspc
+config:
+  targets: claude, codex, opencode    # or: all
+```
 `examples/github-actions-aspc.yml` is a GitHub Actions workflow for `aspc diff`.
 
 ## Commands
@@ -92,8 +104,49 @@ Layer rules, limits, permissions and `deny`/`ask` hooks are enforced.
 The local pre-commit hook can be skipped with `--no-verify`, so the gate an
 agent can't get around is `aspc diff` in CI with branch protection.
 
+## Numbers
+
+Measured on aspc 0.13.0, a release build, on a 4-core 2.1 GHz Intel Xeon
+cloud machine running Linux. The scripts are in [bench/](bench/), so you can
+rerun them on your own machine.
+
+**Speed.** A generated TypeScript repo checked against the spec from
+[example 1](docs/EXAMPLES.md#1-a-layered-app) (three layers, `uses`, an
+import allowlist, `!ast` rules and function limits), with a rule break in one
+features file in 30. Each time is the median of several runs, including
+process start.
+
+| Repo | `aspc check` (whole repo) | Hook before a tool call | Hook after an edit |
+|---|---|---|---|
+| 300 files, 12k lines | 31 ms | 3.5 ms | 4.6 ms |
+| 3,000 files, 123k lines | 222 ms | 4.5 ms | 8.1 ms |
+| 10,000 files, 410k lines | 683 ms | 7.5 ms | 15.6 ms |
+
+The hooks run on every tool call and edit, so they stay in single-digit
+milliseconds for most repos. Starting the program takes about 2 ms.
+
+**Size of what the agent always reads.** The rules from
+[docs/EXAMPLES.md](docs/EXAMPLES.md) written as a plain AGENTS.md, against the
+block `aspc init` writes into AGENTS.md:
+
+| Example | Plain AGENTS.md | aspc block |
+|---|---|---|
+| 1. A layered app | 636 characters, 109 words | 640 characters, 96 words |
+| 7. A desktop app | 1,489 characters, 242 words | 1,301 characters, 174 words |
+
+So the always-loaded rules are about the same size for a small spec and
+around 13% smaller for a larger one. These are character and word counts;
+no tokenizer was run, and token counts vary by model. The bigger saving is what
+the agent doesn't read up front: notes like example 7's FFI guide are added
+only when the agent opens a matching file, and rules are enforced by the
+hooks instead of repeated in prose.
+
+**Binary.** The release build of `aspc` is 10.6 MB, or 9.2 MB stripped, with
+the tree-sitter grammars for TypeScript, JavaScript, Python and Rust built in.
+
 ## Docs
 
+- [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): set up aspc for your agents.
 - [docs/LANGUAGE.md](docs/LANGUAGE.md): the full language reference.
 - [docs/EXAMPLES.md](docs/EXAMPLES.md): worked examples, each compared with a plain AGENTS.md.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version.

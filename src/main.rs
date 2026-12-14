@@ -2,12 +2,16 @@ mod ast;
 mod checker;
 mod explain;
 mod exporter;
+mod approve;
+mod harness;
 mod hook;
 mod mcp;
+mod native;
 mod parser;
 mod paths;
 mod resolve;
 mod syntax;
+mod targets;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Read};
@@ -27,9 +31,15 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum HookFormat {
-    /// Claude Code's format when the input came from Claude Code, aspc's otherwise
+    /// Picked from the input: Claude Code's reply for Claude Code, Codex and Z Code
+    /// payloads, Cline's and Antigravity's for theirs, aspc's JSON otherwise
     Auto,
     Claude,
+    Codex,
+    Zcode,
+    Cline,
+    Antigravity,
+    Opencode,
     Aspc,
 }
 
@@ -52,7 +62,7 @@ enum Commands {
         /// Judge with the working tree's spec and lockfile instead of the base's
         #[arg(long)]
         spec_from_head: bool,
-        /// Don't report changes to specs, .aspc/, .claude/ or git hooks
+        /// Don't report changes to specs, .aspc/, agent hook settings or git hooks
         #[arg(long)]
         allow_spec_change: bool,
         /// Don't report new `aspc-allow` exceptions
@@ -96,13 +106,22 @@ enum Commands {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
-    /// Generate or update harness configs (.claude/settings.json, AGENTS.md, git pre-commit)
+    /// Generate or update harness configs (hook settings for each target, AGENTS.md, git pre-commit)
     Init {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
     /// Explain one rule keyword (`uses`, `!ast`, ...), or list them all
     Explain { keyword: Option<String> },
+    /// Approve one action that aspc asked about, in a tool whose hooks can't
+    /// ask (Codex, Cline, OpenCode). The agent's next try of it goes through.
+    Approve {
+        /// The code from the agent's message
+        code: String,
+        /// Project root (default: the nearest folder up with `.aspc/hook.sh`)
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
 }
 
 fn print_violations(vs: &[checker::Violation]) {
@@ -128,6 +147,23 @@ fn main() -> ExitCode {
 
     match cli.command {
         // Needs no spec, so it works even when repo.aspc doesn't load.
+        Commands::Approve { code, root } => {
+            let root = root.unwrap_or_else(|| approve::find_root(Path::new(".")));
+            match approve::add(&root, &code) {
+                Ok(()) => {
+                    println!(
+                        "approved {} for {} minutes; tell the agent to try again",
+                        code.trim().to_ascii_lowercase(),
+                        approve::VALID_SECS / 60
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("aspc: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Commands::Explain { keyword } => match keyword {
             None => {
                 print!("{}", explain::index());
@@ -266,6 +302,11 @@ fn main() -> ExitCode {
             let format = match format {
                 HookFormat::Auto => hook::Format::Auto,
                 HookFormat::Claude => hook::Format::Claude,
+                HookFormat::Codex => hook::Format::Codex,
+                HookFormat::Zcode => hook::Format::ZCode,
+                HookFormat::Cline => hook::Format::Cline,
+                HookFormat::Antigravity => hook::Format::Antigravity,
+                HookFormat::Opencode => hook::Format::OpenCode,
                 HookFormat::Aspc => hook::Format::Aspc,
             };
             let rp = paths::RootPaths::new(&root);

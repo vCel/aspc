@@ -3,10 +3,19 @@
 #
 # For it to be a real gate:
 #   1. Branch protection on the default branch requires the "aspc diff" check.
-#   2. CODEOWNERS sends spec changes to a human, for example:
-#        *.aspc     @your-team
-#        /.aspc/    @your-team
-#        /.claude/  @your-team
+#   2. CODEOWNERS sends spec changes to a human, one pattern per line (these
+#      match at any depth, for projects below the repository root too):
+#        *.aspc                    @your-team
+#        .aspc/                    @your-team
+#        .claude/                  @your-team
+#        .codex/                   @your-team
+#        .zcode/                   @your-team
+#        zcode.json                @your-team
+#        **/.clinerules/hooks/     @your-team
+#        **/.agents/hooks.json     @your-team
+#        **/.opencode/plugins/     @your-team
+#        opencode.json             @your-team
+#        opencode.jsonc            @your-team
 #   3. A reviewer adds the label "aspc-spec-change" only after approving a change
 #      to the spec, the lockfile, the baseline or the agent settings.
 #   4. A reviewer adds the label "aspc-exception" only after approving each new

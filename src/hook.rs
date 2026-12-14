@@ -1,4 +1,5 @@
 use crate::ast::{HookStmt, Spec};
+use crate::harness::{self, Client};
 use crate::checker::{compile_frozen, path_glob, run_check, run_check_paths, LayerMatcher};
 use crate::parser::{parse_glob_list, parse_rule_call, split_outside_quotes, split_outside_quotes_once, split_raw_items, unquote};
 use crate::paths::{self, RootPaths};
@@ -42,9 +43,30 @@ pub struct HookEvent {
     /// Sub-agent nesting depth, from `ASPC_AGENT_DEPTH` (never from the payload,
     /// which an agent could shape).
     pub depth: usize,
-    /// Claude Code's `hook_event_name`, when the payload came from Claude Code.
-    pub claude_event: Option<String>,
+    /// The tool's own event name (`PreToolUse`, `Stop`, `TaskComplete`, ...),
+    /// when the payload came from a coding tool.
+    pub client_event: Option<String>,
+    /// Claude Code's `stop_hook_active` (Antigravity's `continuationActive`):
+    /// the agent is already continuing because of a stop hook.
     pub stop_hook_active: bool,
+    /// Which tool sent the payload.
+    pub client: Client,
+    /// Other files the same tool call changes (a Codex patch can touch several).
+    pub extra_paths: Vec<String>,
+    /// What the call adds to and removes from each of `extra_paths`, in the
+    /// same order (`file`, `replaced`).
+    pub extra_edits: Vec<(Option<String>, Option<String>)>,
+    /// The tool's result, when the payload carries it (Antigravity PostToolUse).
+    pub prior_result: Option<String>,
+    /// The tool's task id, where it sends one (Cline).
+    pub task_id: Option<String>,
+    /// The session's transcript file, where the tool sends one (Codex).
+    pub transcript: Option<String>,
+}
+
+/// Is this (normalized) tool one that edits files?
+pub fn is_edit_tool(tool: &str) -> bool {
+    EDIT_TOOLS.contains(&tool)
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -73,10 +95,16 @@ impl HookEvent {
             return Err("hook input must be a JSON object".into());
         }
 
-        let raw_path;
+        let mut raw_path;
+        let mut patch_files: Vec<harness::PatchFile> = Vec::new();
+        let cwd = str_field(&v, "cwd");
         if let Some(name) = str_field(&v, "hook_event_name") {
-            ev.claude_event = Some(name);
-            ev.tool = str_field(&v, "tool_name");
+            // Claude Code, Codex and Z Code
+            ev.client_event = Some(name);
+            ev.client = Client::ClaudeLike;
+            ev.transcript = str_field(&v, "transcript_path");
+            let raw_tool = str_field(&v, "tool_name");
+            ev.tool = raw_tool.as_deref().map(harness::normalize_tool);
             ev.stop_hook_active = v.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
             let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
             ev.cmd = str_field(&input, "command");
@@ -104,17 +132,60 @@ impl HookEvent {
                         .join("\n")
                 })
             });
+            // Codex sends its patch as `tool_input.command`, with the files in it.
+            if raw_tool.as_deref() == Some("apply_patch") {
+                let text = ev.cmd.take().unwrap_or_default();
+                if let Some(p) = harness::parse_apply_patch(&text) {
+                    patch_files = p.files;
+                }
+            }
+        } else if v.get("hookEventName").is_some() {
+            raw_path = harness::read_antigravity(&v, &mut ev);
+        } else if v.get("hookName").is_some() {
+            raw_path = harness::read_cline(&v, &mut ev);
         } else {
             if let Some(e) = str_field(&v, "event").filter(|e| !e.is_empty()) {
                 ev.event = e;
             }
-            ev.tool = str_field(&v, "tool");
+            ev.tool = str_field(&v, "tool").map(|t| harness::normalize_tool(&t));
             ev.cmd = str_field(&v, "cmd");
             raw_path = str_field(&v, "path");
             ev.file = str_field(&v, "file");
+            ev.replaced = str_field(&v, "replaced");
+            // A patch (OpenCode's `patch` tool) names its files inside it.
+            if let Some(p) = str_field(&v, "patch").as_deref().and_then(harness::parse_apply_patch) {
+                patch_files = p.files;
+            }
             ev.installed = v.get("installed").and_then(Value::as_bool);
             ev.check_fail = v.get("check_fail").and_then(Value::as_bool);
+            ev.stop_hook_active = v.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
         }
+        // A relative path is relative to where the agent works, when the tool says.
+        let anchor = |p: String| -> String {
+            match &cwd {
+                Some(c) if !Path::new(&p).is_absolute() && !c.is_empty() => {
+                    Path::new(c).join(&p).to_string_lossy().into_owned()
+                }
+                _ => p,
+            }
+        };
+        // Each file of a patch keeps its own text: the first is the event's,
+        // the rest are checked one by one in `run_hook`.
+        let mut files = patch_files.into_iter();
+        if let Some(first) = files.next() {
+            raw_path = Some(anchor(first.path));
+            ev.file = Some(first.added);
+            ev.replaced = Some(first.removed);
+            for f in files {
+                let p = paths::normalize_event_path(root, &anchor(f.path));
+                if !p.is_empty() {
+                    ev.extra_paths.push(p);
+                    ev.extra_edits.push((Some(f.added), Some(f.removed)));
+                }
+            }
+        }
+        harness::resolve_post_tool(&mut ev);
+        harness::cline_completion(&root.given, &mut ev);
         ev.path = raw_path
             .map(|p| paths::normalize_event_path(root, &p))
             .filter(|p| !p.is_empty());
@@ -162,6 +233,16 @@ pub struct HookVerdict {
     pub violations: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    /// Set when an ask was refused in a tool that can't ask: the code the
+    /// user approves with `aspc approve`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+    /// `config: ask:` rules behind an ask, which a tool's own settings may cover.
+    #[serde(skip)]
+    pub config_asks: Vec<String>,
+    /// Set when an ask came from anything other than a `config: ask:` rule.
+    #[serde(skip)]
+    pub other_ask: bool,
 }
 
 impl HookVerdict {
@@ -171,10 +252,47 @@ impl HookVerdict {
     }
 
     fn ask(&mut self, reason: impl Into<String>) {
+        self.other_ask = true;
+        self.ask_quietly(reason);
+    }
+
+    fn ask_quietly(&mut self, reason: impl Into<String>) {
         if self.decision != "deny" {
             self.decision = "ask".into();
         }
         self.reasons.push(reason.into());
+    }
+
+    /// An ask from a `config: ask:` rule.
+    fn ask_config(&mut self, rule: &str) {
+        self.config_asks.push(rule.to_string());
+        self.ask_quietly(format!("aspc config asks before `{rule}`"));
+    }
+
+    /// Adds another verdict's findings (for a call that touches several files).
+    pub fn merge(&mut self, other: HookVerdict) {
+        if other.decision == "deny" || (other.decision == "ask" && self.decision != "deny") {
+            self.decision = other.decision;
+        }
+        fn add<T: PartialEq>(into: &mut Vec<T>, from: Vec<T>) {
+            for x in from {
+                if !into.contains(&x) {
+                    into.push(x);
+                }
+            }
+        }
+        add(&mut self.reasons, other.reasons);
+        add(&mut self.inject, other.inject);
+        add(&mut self.prompts, other.prompts);
+        add(&mut self.run, other.run);
+        add(&mut self.cards, other.cards);
+        add(&mut self.violations, other.violations);
+        add(&mut self.config_asks, other.config_asks);
+        self.other_ask |= other.other_ask;
+        add(&mut self.warnings, other.warnings);
+        add(&mut self.errors, other.errors);
+        self.agents.extend(other.agents);
+        self.skills.extend(other.skills);
     }
 
     pub fn blocks(&self) -> bool {
@@ -334,8 +452,8 @@ pub fn perm_matches(rule: &str, ev: &HookEvent) -> bool {
     if tool == "Bash" {
         return ev.cmd.as_deref().is_some_and(|c| bash_arg_matches(arg, c));
     }
-    if let Some(p) = ev.path.as_deref() {
-        return path_arg_matches(arg, p);
+    if ev.path.is_some() {
+        return ev.path.iter().chain(ev.extra_paths.iter()).any(|p| path_arg_matches(arg, p));
     }
     ev.cmd.as_deref().is_some_and(|c| loose_glob(arg, c))
 }
@@ -354,7 +472,7 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
     }
     let tool = ev.tool.as_deref().unwrap_or("");
     if EDIT_TOOLS.contains(&tool) {
-        if let Some(p) = ev.path.as_deref() {
+        for p in ev.path.iter().chain(ev.extra_paths.iter()) {
             if paths::is_protected(p) {
                 verdict.deny(format!(
                     "`{p}` is protected by aspc (specs, lockfile, harness config and git hooks are edited by a human, with ASPC_ARCHITECT=1)"
@@ -379,8 +497,31 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
     }
     if tool == "Bash" {
         if let Some(cmd) = ev.cmd.as_deref() {
-            const WATCH: &[&str] = &["ASPC_ARCHITECT", "--no-verify", ".aspc", ".claude/", ".git/hooks", "core.hooksPath"];
-            if let Some(hit) = WATCH.iter().find(|w| cmd.contains(*w)) {
+            // Only the user approves; an agent approving itself isn't approval.
+            if runs_aspc_approve(cmd) || cmd.contains(".aspc/approvals") {
+                verdict.deny("only the user approves aspc asks, by running `aspc approve` in their own terminal");
+                return;
+            }
+            const WATCH: &[&str] = &[
+                "ASPC_ARCHITECT",
+                "--no-verify",
+                ".aspc",
+                ".claude/",
+                ".git/hooks",
+                "core.hooksPath",
+                ".codex/",
+                ".zcode",
+                "zcode.json",
+                ".clinerules/hooks",
+                ".agents/hooks",
+                ".opencode/plugins",
+                "opencode.json",
+            ];
+            if runs_aspc(cmd, "init") {
+                // Init rewrites the hooks, the launcher and the tools' own
+                // permission settings, so it is a human's step too.
+                verdict.ask("`aspc init` rewrites hook and permission settings; a human decides that");
+            } else if let Some(hit) = WATCH.iter().find(|w| cmd.contains(*w)) {
                 verdict.ask(format!("command touches aspc's own guard rails (`{hit}`)"));
             } else if cmd.contains("aspc baseline") && !cmd.contains("--prune") {
                 // Recording a baseline accepts every current rule break.
@@ -388,6 +529,181 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
             }
         }
     }
+}
+
+/// Does this shell command run `aspc ... approve`? Looks at each simple
+/// command for an `aspc` program (any path, quoted or not) with an `approve`
+/// word after it, so extra spaces, global options (`aspc --root . approve`)
+/// or `env aspc approve` don't slip past. A command that builds the words at
+/// run time can still hide it; that limit is in the docs.
+fn runs_aspc_approve(cmd: &str) -> bool {
+    runs_aspc(cmd, "approve")
+}
+
+/// Does this shell command run `aspc ... <sub>`? Same reading as
+/// `runs_aspc_approve`.
+fn runs_aspc(cmd: &str, sub: &str) -> bool {
+    simple_commands(cmd).iter().any(|words| {
+        words
+            .iter()
+            .position(|w| {
+                let name = w.rsplit(['/', '\\']).next().unwrap_or(w).replace('\\', "");
+                let bare = w.replace('\\', "");
+                let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
+                ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
+            })
+            .is_some_and(|i| words[i + 1..].iter().any(|w| w.replace('\\', "") == sub))
+    })
+}
+
+/// The simple commands in a shell line, each as its words, read the way the
+/// shell reads them: quotes join a word and are dropped (`a'pp'rove`, `'x;y'`),
+/// a separator counts only outside quotes, `$(...)` and backticks are commands
+/// of their own (also inside double quotes), and a redirection (`>/dev/null`,
+/// `2>&1`, `> 'x;y'`) is taken out of the command it sits in. Backslashes are
+/// kept in the word, so a Windows path still names its program.
+fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Q {
+        None,
+        Single,
+        Double,
+    }
+    #[derive(Default)]
+    struct Cur {
+        words: Vec<String>,
+        word: String,
+        in_word: bool,
+        // The next word is a redirection's target.
+        target: bool,
+        quoted: bool,
+        // A lone unquoted `{` or `}` just ended: grouping, so the command ends.
+        brace: bool,
+    }
+    impl Cur {
+        fn end_word(&mut self) {
+            if self.in_word {
+                let w = std::mem::take(&mut self.word);
+                if self.target {
+                    self.target = false;
+                } else if !self.quoted && (w == "{" || w == "}") {
+                    self.brace = true;
+                } else {
+                    self.words.push(w);
+                }
+                self.in_word = false;
+                self.quoted = false;
+            }
+        }
+        fn end_cmd(&mut self, out: &mut Vec<Vec<String>>) {
+            self.end_word();
+            self.brace = false;
+            self.target = false;
+            if !self.words.is_empty() {
+                out.push(std::mem::take(&mut self.words));
+            }
+        }
+    }
+    let joined = cmd.replace("\\\r\n", "").replace("\\\n", "");
+    let mut out = Vec::new();
+    let mut cur = Cur::default();
+    let mut q = Q::None;
+    // Commands around an open `$(` or backtick: (state, quote, opened by backtick).
+    let mut outer: Vec<(Cur, Q, bool)> = Vec::new();
+    let mut chars = joined.chars().peekable();
+    while let Some(c) = chars.next() {
+        let open = |cur: &mut Cur, q: Q, tick: bool, outer: &mut Vec<(Cur, Q, bool)>| {
+            outer.push((std::mem::take(cur), q, tick));
+        };
+        match (q, c) {
+            (Q::Single, '\'') => q = Q::None,
+            (Q::Single, _) => cur.word.push(c),
+            (Q::Double, '"') => q = Q::None,
+            (Q::Double, '`') => {
+                open(&mut cur, q, true, &mut outer);
+                q = Q::None;
+            }
+            (Q::Double, '$') if chars.peek() == Some(&'(') => {
+                chars.next();
+                open(&mut cur, q, false, &mut outer);
+                q = Q::None;
+            }
+            (_, '\\') => {
+                cur.in_word = true;
+                cur.word.push(c);
+                if let Some(n) = chars.next() {
+                    cur.word.push(n);
+                }
+            }
+            (Q::Double, _) => cur.word.push(c),
+            (Q::None, '\'') => {
+                q = Q::Single;
+                cur.in_word = true;
+                cur.quoted = true;
+            }
+            (Q::None, '"') => {
+                q = Q::Double;
+                cur.in_word = true;
+                cur.quoted = true;
+            }
+            (Q::None, '$') if chars.peek() == Some(&'(') => {
+                chars.next();
+                open(&mut cur, q, false, &mut outer);
+            }
+            (Q::None, '`') if !outer.last().is_some_and(|o| o.2) => open(&mut cur, q, true, &mut outer),
+            (Q::None, ')' | '`') if !outer.is_empty() && (c == '`') == outer.last().unwrap().2 => {
+                cur.end_cmd(&mut out);
+                let (mut back, bq, _) = outer.pop().unwrap();
+                // The output becomes part of the word the substitution sat in.
+                back.in_word = true;
+                cur = back;
+                q = bq;
+            }
+            (Q::None, ' ' | '\t' | '\r') => cur.end_word(),
+            (Q::None, '<' | '>') => {
+                // `2>`: the number is the descriptor, not a word.
+                if cur.in_word && !cur.target && cur.word.chars().all(|d| d.is_ascii_digit()) {
+                    cur.word.clear();
+                    cur.in_word = false;
+                } else {
+                    cur.end_word();
+                }
+                match (c, chars.peek()) {
+                    ('<', Some('>' | '<')) | ('>', Some('>' | '|')) => {
+                        chars.next();
+                    }
+                    _ => {}
+                }
+                if c == '<' && chars.peek() == Some(&'<') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'(') {
+                    // `<(...)` / `>(...)`: a command, not a file name.
+                    chars.next();
+                    open(&mut cur, q, false, &mut outer);
+                } else {
+                    cur.target = true;
+                }
+            }
+            (Q::None, ';' | '&' | '|' | '\n' | '(' | ')' | '`') => cur.end_cmd(&mut out),
+            (Q::None, _) => {
+                cur.in_word = true;
+                cur.word.push(c);
+            }
+        }
+        // `{ aspc init; }`: a lone brace is grouping, not a word.
+        if std::mem::take(&mut cur.brace) {
+            cur.end_cmd(&mut out);
+        }
+    }
+    cur.end_cmd(&mut out);
+    while let Some((mut back, _, _)) = outer.pop() {
+        back.end_cmd(&mut out);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +811,7 @@ pub fn eval_hook(spec: &Spec, ev: &HookEvent, root: &RootPaths) -> HookVerdict {
         if let Some(r) = spec.config.deny.iter().find(|r| perm_matches(r, ev)) {
             e.v.deny(format!("denied by aspc config rule `{r}`"));
         } else if let Some(r) = spec.config.ask.iter().find(|r| perm_matches(r, ev)) {
-            e.v.ask(format!("aspc config asks before `{r}`"));
+            e.v.ask_config(r);
         }
     }
 
@@ -1034,6 +1350,31 @@ fn tail(text: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Stops a timed-out `run` command and everything it started.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The command leads its own process group (see `exec_runs`), so a
+        // negative pid kills it and everything it started. Called directly,
+        // not through a `kill` program that might not be on PATH.
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: kill(2) takes plain integers and touches no memory.
+            // ESRCH means the group is already gone, which is fine.
+            let err = (unsafe { kill(-pid, 9) } != 0).then(std::io::Error::last_os_error);
+            if let Some(e) = err.filter(|e| e.raw_os_error() != Some(3)) {
+                eprintln!(
+                    "warning: couldn't stop the commands started by pid {pid} ({}); only the command itself is stopped",
+                    e
+                );
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
     for cmd in verdict.run.clone() {
         let mut command = if cfg!(windows) {
@@ -1050,31 +1391,39 @@ pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Its own process group, so a timeout stops everything it started.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let result = match command.spawn() {
             Err(e) => RunResult { cmd: cmd.clone(), ok: false, status: None, output_tail: format!("could not start: {e}") },
             Ok(mut child) => {
-                let mut out = child.stdout.take();
-                let mut err = child.stderr.take();
-                let t_out = std::thread::spawn(move || {
-                    let mut s = String::new();
-                    if let Some(o) = out.as_mut() {
-                        let _ = o.read_to_string(&mut s);
-                    }
-                    s
-                });
-                let t_err = std::thread::spawn(move || {
-                    let mut s = String::new();
-                    if let Some(e) = err.as_mut() {
-                        let _ = e.read_to_string(&mut s);
-                    }
-                    s
-                });
+                // Readers hand their text over a channel, so a program left
+                // running in the background with the pipes open can't hold
+                // the hook's reply past the timeout.
+                let (tx, rx) = std::sync::mpsc::channel::<(u8, String)>();
+                for (i, pipe) in [
+                    child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>),
+                    child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut s = String::new();
+                        if let Some(mut p) = pipe {
+                            let _ = p.read_to_string(&mut s);
+                        }
+                        let _ = tx.send((i as u8, s));
+                    });
+                }
+                drop(tx);
                 let start = Instant::now();
                 let status = loop {
                     match child.try_wait() {
                         Ok(Some(st)) => break Some(st),
                         Ok(None) if start.elapsed() >= timeout => {
-                            let _ = child.kill();
+                            kill_tree(&mut child);
                             let _ = child.wait();
                             break None;
                         }
@@ -1082,7 +1431,23 @@ pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
                         Err(_) => break None,
                     }
                 };
-                let text = format!("{}{}", t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default());
+                // Collect what's there, waiting a moment at most.
+                let grace = Instant::now() + Duration::from_millis(500);
+                let mut parts = [String::new(), String::new()];
+                let mut cut = false;
+                for _ in 0..2 {
+                    match rx.recv_timeout(grace.saturating_duration_since(Instant::now())) {
+                        Ok((i, s)) => parts[usize::from(i)] = s,
+                        Err(_) => {
+                            cut = true;
+                            break;
+                        }
+                    }
+                }
+                let mut text = format!("{}{}", parts[0], parts[1]);
+                if cut {
+                    text.push_str("\n(output cut: a program it started is still writing)");
+                }
                 match status {
                     Some(st) => RunResult { cmd: cmd.clone(), ok: st.success(), status: st.code(), output_tail: tail(&text, 30) },
                     None => RunResult {
@@ -1107,8 +1472,15 @@ pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
+    /// Picked from the payload's shape (Claude Code's format for Claude Code,
+    /// Codex and Z Code payloads).
     Auto,
     Claude,
+    Codex,
+    ZCode,
+    Cline,
+    Antigravity,
+    OpenCode,
     Aspc,
 }
 
@@ -1121,18 +1493,66 @@ pub enum Format {
 /// (`stop_hook_active`).
 ///
 /// aspc format: the verdict as JSON, exit 1 when it blocks.
-pub fn render(verdict: &HookVerdict, ev: &HookEvent, format: Format) -> (String, u8) {
-    let claude = match format {
-        Format::Claude => true,
-        Format::Aspc => false,
-        Format::Auto => ev.claude_event.is_some(),
-    };
-    if !claude {
-        let text = serde_json::to_string_pretty(verdict).unwrap_or_default();
-        return (text, if verdict.blocks() { 1 } else { 0 });
+fn resolve_format(format: Format, ev: &HookEvent) -> Format {
+    match (format, ev.client) {
+        (Format::Auto, Client::ClaudeLike) => Format::Claude,
+        (Format::Auto, Client::Cline) => Format::Cline,
+        (Format::Auto, Client::Antigravity) => Format::Antigravity,
+        (Format::Auto, Client::Flat) => Format::Aspc,
+        (f, _) => f,
     }
+}
 
-    let hook_event = ev.claude_event.clone().unwrap_or_else(|| match ev.event.as_str() {
+/// Will the tool itself prompt for every reason behind this ask? Only when
+/// each came from a `config: ask:` rule that init wrote into the tool's own
+/// settings. OpenCode may not split shell chains, so there only a single
+/// command counts.
+fn natively_asked(verdict: &HookVerdict, ev: &HookEvent, fmt: Format, root: &std::path::Path) -> bool {
+    let tool = match fmt {
+        Format::Codex => "codex",
+        Format::OpenCode => "opencode",
+        _ => return false,
+    };
+    if verdict.other_ask || verdict.config_asks.is_empty() {
+        return false;
+    }
+    if tool == "opencode" && ev.cmd.as_deref().is_some_and(|c| cmd_segments(c).len() > 1) {
+        return false;
+    }
+    // Codex reads its rules at session start; a session older than them
+    // won't ask.
+    if tool == "codex" && !crate::native::codex_rules_loaded(root, ev.transcript.as_deref()) {
+        return false;
+    }
+    verdict.config_asks.iter().all(|r| crate::native::covers(root, tool, r))
+}
+
+/// Tools whose hooks can't ask the user: there an ask needs `aspc approve`.
+fn cannot_ask(format: Format) -> bool {
+    matches!(format, Format::Codex | Format::Cline | Format::OpenCode)
+}
+
+pub fn render(verdict: &HookVerdict, ev: &HookEvent, format: Format) -> (String, u8) {
+    let format = resolve_format(format, ev);
+    match format {
+        Format::Aspc | Format::Auto => {
+            let text = serde_json::to_string_pretty(verdict).unwrap_or_default();
+            (text, if verdict.blocks() { 1 } else { 0 })
+        }
+        Format::Cline => (harness::render_cline(verdict, ev), 0),
+        Format::Antigravity => (harness::render_antigravity(verdict, ev), 0),
+        Format::OpenCode => (harness::render_opencode(verdict, ev), 0),
+        Format::Claude | Format::ZCode => render_claude(verdict, ev, true),
+        // Codex hooks can't ask the user, so an ask is refused with a note.
+        Format::Codex => render_claude(verdict, ev, false),
+    }
+}
+
+/// Claude Code's hook reply, which Codex and Z Code share. Without `can_ask`
+/// (Codex) an ask becomes a deny that says a human has to approve.
+fn render_claude(verdict: &HookVerdict, ev: &HookEvent, can_ask: bool) -> (String, u8) {
+
+    let hook_event = ev.client_event.clone().unwrap_or_else(|| match ev.event.as_str() {
         "pre_tool" => "PreToolUse".into(),
         "write" | "read" => "PostToolUse".into(),
         "turn_end" => "Stop".into(),
@@ -1146,10 +1566,15 @@ pub fn render(verdict: &HookVerdict, ev: &HookEvent, format: Format) -> (String,
     match hook_event.as_str() {
         "PreToolUse" => {
             let mut hso = json!({ "hookEventName": "PreToolUse" });
-            let decision = if verdict.blocks() { "deny" } else { verdict.decision.as_str() };
+            let mut decision = if verdict.blocks() { "deny" } else { verdict.decision.as_str() };
+            let mut reason = if reason.is_empty() { "aspc".to_string() } else { reason };
+            if decision == "ask" && !can_ask {
+                decision = "deny";
+                reason = harness::ask_as_deny(&reason, verdict.approval.as_deref());
+            }
             if decision == "deny" || decision == "ask" {
                 hso["permissionDecision"] = json!(decision);
-                hso["permissionDecisionReason"] = json!(if reason.is_empty() { "aspc".to_string() } else { reason });
+                hso["permissionDecisionReason"] = json!(reason);
             }
             if !context.is_empty() {
                 hso["additionalContext"] = json!(context);
@@ -1195,9 +1620,55 @@ pub fn run_hook(
 ) -> Result<(String, u8), String> {
     let ev = HookEvent::from_json(input, cli_event, root)?;
     let mut verdict = eval_hook(spec, &ev, root);
+    // A call that changes several files (a Codex patch) is checked for each.
+    for (i, extra) in ev.extra_paths.iter().enumerate() {
+        let (file, replaced) = ev.extra_edits.get(i).cloned().unwrap_or((None, None));
+        let one = HookEvent {
+            path: Some(extra.clone()),
+            extra_paths: Vec::new(),
+            extra_edits: Vec::new(),
+            file,
+            replaced,
+            ..ev.clone()
+        };
+        verdict.merge(eval_hook(spec, &one, root));
+    }
+    let fmt = resolve_format(format, &ev);
+    // Asks that init copied into the tool's own permission settings pass
+    // through here, so the tool shows its own approval prompt.
+    if ev.event == "pre_tool" && verdict.decision == "ask" && natively_asked(&verdict, &ev, fmt, &root.given) {
+        verdict.decision = "allow".into();
+        verdict.reasons.clear();
+    }
+    // Any other ask, where the tool can't ask, waits for `aspc approve <code>`.
+    if ev.event == "pre_tool" && verdict.decision == "ask" && cannot_ask(fmt) {
+        let code = crate::approve::code_for(&ev);
+        if crate::approve::take(&root.given, &code) {
+            verdict.decision = "allow".into();
+            verdict.reasons.clear();
+            verdict.inject.push(format!("The user approved this action with `aspc approve {code}`."));
+        } else {
+            verdict.approval = Some(code);
+        }
+    }
     if let Some(timeout) = exec_run {
         if !verdict.decision.eq("deny") {
             exec_runs(&mut verdict, &root.given, timeout);
+        }
+    }
+    // Cline: block finishing a task once in a row, as Stop does elsewhere.
+    // After the `run` commands, so a failing one counts too.
+    if ev.client == Client::Cline && ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse") {
+        if let Err(e) = harness::cline_mark_stop(&root.given, &ev, verdict.blocks()) {
+            // Without the marker every finish would be sent back, forever.
+            let mut open: Vec<String> =
+                verdict.violations.drain(..).chain(verdict.errors.drain(..)).chain(verdict.reasons.drain(..)).collect();
+            open.dedup();
+            verdict.decision = "allow".into();
+            verdict.warnings.push(format!("couldn't save the Cline finish marker ({e}); letting this finish through"));
+            if !open.is_empty() {
+                verdict.inject.push(format!("aspc couldn't hold this finish, but these are still open:\n{}", open.join("\n")));
+            }
         }
     }
     Ok(render(&verdict, &ev, format))
@@ -1452,6 +1923,380 @@ mod tests {
         let input = json!({"hook_event_name": "Stop", "stop_hook_active": true}).to_string();
         let (out, _) = run_hook(&s, "turn_end", &input, &r, Format::Auto, None).unwrap();
         assert!(!out.contains("\"block\""));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn codex_patch_checks_every_file_and_cannot_ask() {
+        let (r, d) = root();
+        let s = spec("config:\n  ask: \"Bash(npm install:*)\"\n");
+        let patch = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Add File: specs/extra.aspc\n+layer x **:\n*** End Patch";
+        let ev = HookEvent::from_json(&claude("PreToolUse", "apply_patch", json!({"command": patch})), "pre_tool", &r).unwrap();
+        assert_eq!(ev.tool.as_deref(), Some("Edit"));
+        assert_eq!(ev.path.as_deref(), Some("src/a.ts"));
+        assert_eq!(ev.extra_paths, vec!["specs/extra.aspc".to_string()]);
+        assert!(ev.cmd.is_none(), "the patch isn't a shell command");
+        if !architect_mode() {
+            let (out, _) = run_hook(&s, "pre_tool", &claude("PreToolUse", "apply_patch", json!({"command": patch})), &r, Format::Codex, None).unwrap();
+            let j: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(j["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert!(out.contains("specs/extra.aspc"));
+        }
+        // Codex has no "ask": it is refused with a code the user approves.
+        let input = claude("PreToolUse", "Bash", json!({"command": "npm install left-pad"}));
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["hookSpecificOutput"]["permissionDecision"], "deny");
+        let code = crate::approve::code_for(&HookEvent::from_json(&input, "pre_tool", &r).unwrap());
+        assert!(out.contains(&format!("aspc approve {code}")), "{out}");
+        // Once the user approves, the same action goes through once.
+        crate::approve::add(&r.given, &code).unwrap();
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(!out.contains("permissionDecision"), "{out}");
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("\"deny\""), "an approval is used once");
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::ZCode, None).unwrap();
+        assert!(out.contains("\"ask\""), "Z Code can ask");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn asks_in_the_tools_own_settings_use_the_tools_prompt() {
+        let (r, d) = root();
+        let s = spec("config:\n  ask: \"Bash(npm install:*)\"\n");
+        crate::native::write_native(&r.given, "MARK", &s.config.ask, &[], true, true).unwrap();
+        let input = claude("PreToolUse", "Bash", json!({"command": "npm install left-pad"}));
+        // A Codex session that started before init hasn't loaded the rules.
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        // One that started after does, so its own prompt handles the ask.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let transcript = r.given.join("session.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let mut fresh: Value = serde_json::from_str(&input).unwrap();
+        fresh["transcript_path"] = json!(transcript.to_str().unwrap());
+        let (out, _) = run_hook(&s, "pre_tool", &fresh.to_string(), &r, Format::Codex, None).unwrap();
+        // Without a creation time on this file system, the fallback stays.
+        if std::fs::metadata(&transcript).unwrap().created().is_ok() {
+            assert!(!out.contains("permissionDecision"), "{out}");
+        } else {
+            assert!(out.contains("aspc approve"), "{out}");
+        }
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::OpenCode, None).unwrap();
+        assert!(!out.contains("block"), "{out}");
+        // OpenCode may not split a chain, so a chained command still needs a code.
+        let chained = claude("PreToolUse", "Bash", json!({"command": "cd web && npm install x"}));
+        let (out, _) = run_hook(&s, "pre_tool", &chained, &r, Format::OpenCode, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        // Cline has no permission settings: still a code.
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Cline, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        // An ask the settings can't express still needs a code in Codex.
+        let base = claude("PreToolUse", "Bash", json!({"command": "aspc baseline"}));
+        let (out, _) = run_hook(&s, "pre_tool", &base, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_payloads_and_replies() {
+        let (r, d) = root();
+        let s = spec("config:\n  deny: \"Bash(rm -rf:*)\"\non write:\n  prompt \"keep files small\"\n");
+        let pre = json!({"hookName": "PreToolUse", "workspaceRoots": ["/w"],
+            "preToolUse": {"tool": "execute_command", "parameters": {"command": "rm -rf build"}}}).to_string();
+        let (out, code) = run_hook(&s, "pre_tool", &pre, &r, Format::Auto, None).unwrap();
+        assert_eq!(code, 0);
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["cancel"], true);
+        assert!(j["errorMessage"].as_str().unwrap().contains("rm -rf"));
+        // After a write, feedback goes into the context and nothing is cancelled.
+        let post = json!({"hookName": "PostToolUse",
+            "postToolUse": {"tool": "replace_in_file", "parameters": {"path": "src/a.ts",
+                "diff": "------- SEARCH\na\n=======\nb\n+++++++ REPLACE"}, "success": true}}).to_string();
+        let ev = HookEvent::from_json(&post, "post_tool", &r).unwrap();
+        assert_eq!((ev.event.as_str(), ev.tool.as_deref(), ev.file.as_deref()), ("write", Some("Edit"), Some("b")));
+        let (out, _) = run_hook(&s, "post_tool", &post, &r, Format::Cline, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["cancel"], false);
+        assert!(j["contextModification"].as_str().unwrap().contains("keep files small"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn agents_cannot_approve_themselves() {
+        let (r, d) = root();
+        let s = spec("");
+        for cmd in [
+            "aspc approve 1a2b3c4d",
+            "echo 1a2b3c4d 0 >> .aspc/approvals",
+            "aspc >/dev/null approve 1a2b3c4d",
+            "aspc >'x;y' approve 1a2b3c4d",
+            "aspc 2>'a&b' approve 1a2b3c4d",
+        ] {
+            let input = claude("PreToolUse", "Bash", json!({"command": cmd}));
+            let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Claude, None).unwrap();
+            if !architect_mode() {
+                assert!(out.contains("\"deny\""), "{cmd}: {out}");
+            }
+        }
+        // `aspc init` is a human's step too: the hook asks.
+        for cmd in ["aspc init", "aspc >/dev/null init", "aspc >'x;y' init", "aspc --spec 'a;b' init"] {
+            let input = claude("PreToolUse", "Bash", json!({"command": cmd}));
+            let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Claude, None).unwrap();
+            if !architect_mode() {
+                assert!(out.contains("\"ask\""), "{cmd}: {out}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_is_sent_back_once_when_finishing_with_rule_breaks() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "TODO\n").unwrap();
+        let s = spec("layer app src/**:\n  !regex TODO -> an issue link\non turn_end:\n  check\n");
+        let finish = json!({"hookName": "PreToolUse", "taskId": "t1",
+            "preToolUse": {"tool": "attempt_completion", "parameters": {"result": "done"}}}).to_string();
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["cancel"], true, "{out}");
+        assert!(j["errorMessage"].as_str().unwrap().contains("!regex TODO"));
+        // Straight away again: let it finish, as Stop does elsewhere.
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["cancel"], false, "{out}");
+        // Any other tool call in between resets it.
+        let other = json!({"hookName": "PreToolUse", "taskId": "t1",
+            "preToolUse": {"tool": "read_file", "parameters": {"path": "src/a.ts"}}}).to_string();
+        run_hook(&s, "pre_tool", &other, &r, Format::Cline, None).unwrap();
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
+        assert!(out.contains("\"cancel\":true"), "{out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_tasks_keep_their_own_send_back() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "TODO\n").unwrap();
+        let s = spec("layer app src/**:\n  !regex TODO -> an issue link\non turn_end:\n  check\n");
+        let finish = |t: &str| {
+            json!({"hookName": "PreToolUse", "taskId": t,
+                "preToolUse": {"tool": "attempt_completion", "parameters": {"result": "done"}}})
+            .to_string()
+        };
+        let other = |t: &str| {
+            json!({"hookName": "PreToolUse", "taskId": t,
+                "preToolUse": {"tool": "read_file", "parameters": {"path": "src/a.ts"}}})
+            .to_string()
+        };
+        let cancels = |input: &str| run_hook(&s, "pre_tool", input, &r, Format::Cline, None).unwrap().0.contains("\"cancel\":true");
+        assert!(cancels(&finish("t1")));
+        // Another task's calls don't touch t1's marker, and t2 isn't waived.
+        assert!(!cancels(&other("t2")));
+        assert!(cancels(&finish("t2")));
+        assert!(!cancels(&finish("t1")), "t1 was already sent back once");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_send_back_counts_failing_runs() {
+        let (r, d) = root();
+        let s = spec("cmds:\n  bad: \"exit 1\"\non turn_end:\n  run bad\n");
+        let finish = json!({"hookName": "PreToolUse", "taskId": "t1",
+            "preToolUse": {"tool": "attempt_completion", "parameters": {"result": "done"}}}).to_string();
+        let t = Some(Duration::from_secs(10));
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, t).unwrap();
+        assert!(out.contains("\"cancel\":true"), "{out}");
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, t).unwrap();
+        assert!(out.contains("\"cancel\":false"), "sent back once only: {out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_timeout_stops_background_children_too() {
+        let (r, d) = root();
+        let s = spec("cmds:\n  slow: \"sleep 20 & echo $! > child.pid; wait\"\non write:\n  run slow\n");
+        let input = claude("PostToolUse", "Write", json!({"file_path": "a.txt"}));
+        let start = Instant::now();
+        let (out, _) = run_hook(&s, "write", &input, &r, Format::Auto, Some(Duration::from_millis(300))).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert!(out.contains("timed out"), "{out}");
+        // The background `sleep` itself is gone, not just the shell.
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let pid: i32 = std::fs::read_to_string(d.join("child.pid")).unwrap().trim().parse().unwrap();
+            // A killed child nobody has reaped yet shows as a zombie (`Z`).
+            let alive = || {
+                // SAFETY: signal 0 only checks that the process exists.
+                let exists = unsafe { kill(pid, 0) } == 0;
+                let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|st| st.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')));
+                exists && !zombie
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while alive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if alive() {
+                // SAFETY: as above; cleans up before failing.
+                unsafe { kill(pid, 9) };
+                panic!("the background child {pid} outlived the timeout");
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn opencode_patches_and_edits_are_judged_in_full() {
+        let (r, d) = root();
+        let s = spec("layer app src/**:\n  !regex TODO as todo\n");
+        // Every file of a patch is checked, so a protected one further down is caught.
+        let patch = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** Add File: repo.aspc\n+layer x **:\n*** End Patch";
+        let input = json!({"tool": "patch", "patch": patch}).to_string();
+        let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::OpenCode, None).unwrap();
+        assert!(out.contains("block"), "{out}");
+        // With the removed text, an exception elsewhere in the file doesn't hide a new one.
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/b.ts"), "a // aspc-allow todo: old\nb\n").unwrap();
+        let edit = json!({"tool": "edit", "path": "src/b.ts", "replaced": "b", "file": "b // aspc-allow todo: new"}).to_string();
+        let (out, _) = run_hook(&s, "pre_tool", &edit, &r, Format::OpenCode, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn self_approval_is_refused_in_any_spelling() {
+        for cmd in [
+            "aspc approve 0123abcd",
+            "aspc  approve 0123abcd",
+            "aspc\tapprove 0123abcd",
+            "aspc --root . approve 0123abcd",
+            "/usr/local/bin/aspc --spec repo.aspc approve 0123abcd",
+            "env aspc approve 0123abcd",
+            "true && \"aspc\" approve 0123abcd",
+            "aspc a'pp'rove 0123abcd",
+            "as\"pc\" approve 0123abcd",
+            "aspc approve>/dev/null 0123abcd",
+            "aspc approve</dev/null",
+            "aspc \\\n  approve 0123abcd",
+            "aspc a\\pprove 0123abcd",
+            "C:\\tools\\aspc.exe approve 0123abcd",
+        ] {
+            assert!(runs_aspc_approve(cmd), "{cmd}");
+        }
+        for cmd in ["aspc check", "echo approve; aspc check", "npm run approve"] {
+            assert!(!runs_aspc_approve(cmd), "{cmd}");
+        }
+        assert!(runs_aspc("aspc --spec other.aspc init", "init"));
+        assert!(runs_aspc("cd sub && ./bin/aspc init --targets all", "init"));
+        assert!(!runs_aspc("git init && aspc check", "init"));
+        for cmd in ["aspc >/dev/null init", "aspc 2>&1 init", "aspc </dev/null approve 0123abcd", "aspc > out approve 0123abcd"] {
+            assert!(runs_aspc(cmd, "init") || runs_aspc(cmd, "approve"), "{cmd}");
+        }
+        assert!(!runs_aspc("aspc check > init", "init"));
+        // Quotes keep a separator inside one word, redirection target or not.
+        for cmd in [
+            "aspc >'x;y' init",
+            "aspc > \"x|y\" init",
+            "aspc --spec 'a;b' init",
+            "aspc --spec x{y} init",
+            "{ aspc init; }",
+            "echo \"$(aspc init)\"",
+            "echo `aspc init`",
+            "aspc > \"$(pwd)/log\" init",
+            "cat <(aspc init)",
+        ] {
+            assert!(runs_aspc(cmd, "init"), "{cmd}");
+        }
+        assert!(runs_aspc("aspc >'x;y' approve 0123abcd", "approve"));
+        assert!(runs_aspc("aspc 2>'a&b' approve 0123abcd", "approve"));
+        for cmd in ["echo 'aspc; init'", "aspc check; echo init", "aspc check > 'init'", "echo \"aspc\" | grep init"] {
+            assert!(!runs_aspc(cmd, "init"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn each_patch_file_is_checked_with_its_own_text() {
+        let (r, d) = root();
+        let s = spec("on pre_tool:\n  if path in src/b.ts and \"TODO\" in file: deny\n");
+        let deny = |patch: &str| {
+            let (out, _) = run_hook(&s, "pre_tool", &claude("PreToolUse", "apply_patch", json!({"command": patch})), &r, Format::Codex, None).unwrap();
+            out.contains("\"deny\"")
+        };
+        let a_first = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Update File: src/b.ts\n@@\n-c\n+TODO\n*** End Patch";
+        let b_first = "*** Begin Patch\n*** Update File: src/b.ts\n@@\n-c\n+TODO\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** End Patch";
+        let todo_in_a = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+TODO\n*** Update File: src/b.ts\n@@\n-c\n+d\n*** End Patch";
+        assert!(deny(a_first));
+        assert!(deny(b_first));
+        assert!(!deny(todo_in_a), "TODO in another file isn't b.ts's");
+        // Taking an exception out of one file doesn't hide a new one in another.
+        if !architect_mode() {
+            let s = spec("layer app src/**:\n  !regex TODO -> an issue link\n");
+            let patch = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x // aspc-allow app/regex: old\n+x\n*** Update File: src/b.ts\n@@\n-y\n+y // aspc-allow app/regex: new\n*** End Patch";
+            let ev = HookEvent::from_json(&claude("PreToolUse", "apply_patch", json!({"command": patch})), "pre_tool", &r).unwrap();
+            let mut v = eval_hook(&s, &ev, &r);
+            for (i, p) in ev.extra_paths.iter().enumerate() {
+                let (file, replaced) = ev.extra_edits[i].clone();
+                v.merge(eval_hook(&s, &HookEvent { path: Some(p.clone()), extra_paths: vec![], extra_edits: vec![], file, replaced, ..ev.clone() }, &r));
+            }
+            assert_eq!(v.decision, "ask", "{v:?}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn antigravity_payloads_and_replies() {
+        let (r, d) = root();
+        let s = spec("on write:\n  prompt \"run the tests\"\n");
+        let pre = json!({"hookEventName": "PreToolUse",
+            "toolCall": {"id": "1", "name": "write_file", "args": {"Path": "repo.aspc", "Content": "x"}}}).to_string();
+        if !architect_mode() {
+            let (out, _) = run_hook(&s, "pre_tool", &pre, &r, Format::Auto, None).unwrap();
+            let j: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(j["decision"], "deny");
+        }
+        let ok = json!({"hookEventName": "PreToolUse",
+            "toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": "ls"}}}).to_string();
+        let (out, _) = run_hook(&s, "pre_tool", &ok, &r, Format::Auto, None).unwrap();
+        assert_eq!(out, "{\"decision\":\"allow\"}");
+        // PostToolUse can only replace the result, so aspc adds to it.
+        let post = json!({"hookEventName": "PostToolUse", "result": "wrote 1 line",
+            "toolCall": {"id": "2", "name": "edit_file", "args": {"Path": "src/a.ts", "Target": "a", "Replacement": "b"}}}).to_string();
+        let (out, _) = run_hook(&s, "post_tool", &post, &r, Format::Auto, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert!(j["overwriteResult"].as_str().unwrap().starts_with("wrote 1 line\n\n"));
+        assert!(j["overwriteResult"].as_str().unwrap().contains("run the tests"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn antigravity_and_opencode_turn_end() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "// fine\nTODO\n").unwrap();
+        let s = spec("layer app src/**:\n  !regex TODO -> an issue link\non turn_end:\n  check\n");
+        let stop = |active: bool| json!({"hookEventName": "Stop", "continuationActive": active, "fullyIdle": true}).to_string();
+        let (out, _) = run_hook(&s, "turn_end", &stop(false), &r, Format::Auto, None).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["decision"], "continue");
+        let (out, _) = run_hook(&s, "turn_end", &stop(true), &r, Format::Auto, None).unwrap();
+        assert_eq!(out, "{}", "never continues twice in a row");
+        let (out, code) = run_hook(&s, "turn_end", "{\"stop_hook_active\":false}", &r, Format::OpenCode, None).unwrap();
+        assert_eq!(code, 0);
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert!(j["block"].as_str().unwrap().contains("!regex TODO"));
+        // The OpenCode plugin's own payload: OpenCode's tool names map too.
+        let pre = json!({"tool": "edit", "path": "x/repo.aspc"}).to_string();
+        if !architect_mode() {
+            let (out, _) = run_hook(&s, "pre_tool", &pre, &r, Format::OpenCode, None).unwrap();
+            assert!(out.contains("\"block\""));
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 }

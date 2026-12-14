@@ -233,21 +233,27 @@ fn link_agents_md(text: &str) -> Option<String> {
 pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>, String> {
     let mut written = Vec::new();
 
-    // 1. .claude/settings.json (merged)
+    // 1. .claude/settings.json (merged), when Claude Code is a target
     let claude_dir = root.join(".claude");
-    fs::create_dir_all(&claude_dir).map_err(|e| e.to_string())?;
-    let settings_path = claude_dir.join("settings.json");
-    let existing = match fs::read_to_string(&settings_path) {
-        Ok(raw) if raw.trim().is_empty() => Value::Null,
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
-            format!(".claude/settings.json is not valid JSON ({e}); fix it first, init won't overwrite it")
-        })?,
-        Err(_) => Value::Null,
-    };
-    let merged = merge_claude_settings(existing, spec, spec_rel)?;
-    let text = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())? + "\n";
-    fs::write(&settings_path, text).map_err(|e| e.to_string())?;
-    written.push(".claude/settings.json".into());
+    if crate::targets::targets(spec).iter().any(|t| t == "claude") {
+        fs::create_dir_all(&claude_dir).map_err(|e| e.to_string())?;
+        let settings_path = claude_dir.join("settings.json");
+        let existing = match fs::read_to_string(&settings_path) {
+            Ok(raw) if raw.trim().is_empty() => Value::Null,
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+                format!(".claude/settings.json is not valid JSON ({e}); fix it first, init won't overwrite it")
+            })?,
+            Err(_) => Value::Null,
+        };
+        let merged = merge_claude_settings(existing, spec, spec_rel)?;
+        let text = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())? + "\n";
+        fs::write(&settings_path, text).map_err(|e| e.to_string())?;
+        written.push(".claude/settings.json".into());
+    }
+
+    // 1b. Other coding tools' hook settings (`targets:`)
+    let prefix = git_out(root, &["rev-parse", "--show-prefix"]);
+    written.extend(crate::targets::init_targets(spec, root, spec_rel, prefix.as_deref())?);
 
     // 2. AGENTS.md (managed block only)
     let compiled = compile_frozen(spec);
@@ -277,7 +283,8 @@ pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    if has_block && !same_file {
+    let for_claude = crate::targets::targets(spec).iter().any(|t| t == "claude");
+    if has_block && !same_file && for_claude {
         let current = fs::read_to_string(&claude_md).unwrap_or_default();
         if let Some(updated) = link_agents_md(&current) {
             fs::write(&claude_md, updated).map_err(|e| e.to_string())?;
@@ -298,8 +305,8 @@ pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>
         let block = format!(
             r#"{BEGIN_SH}
 if [ "$ASPC_ARCHITECT" != "1" ]; then
-  if git diff --cached --name-only | grep -E '(\.aspc$|^\.aspc/|^\.claude/|/\.claude/)' >/dev/null 2>&1; then
-    echo "error: specs, .aspc/ and .claude/ are read-only for agents; a human re-runs with ASPC_ARCHITECT=1" >&2
+  if git diff --cached --name-only -z | tr '\0' '\n' | grep -E '(\.aspc$|(^|/)\.aspc/|(^|/)\.claude/|(^|/)\.codex/|(^|/)\.zcode/|(^|/)zcode\.json$|(^|/)\.clinerules/hooks/|(^|/)\.agents/hooks\.json$|(^|/)\.opencode/plugins/|(^|/)opencode\.jsonc?$)' >/dev/null 2>&1; then
+    echo "error: specs, .aspc/ and coding tools' hook settings are read-only for agents; a human re-runs with ASPC_ARCHITECT=1" >&2
     exit 3
   fi
 fi
