@@ -101,7 +101,8 @@ fn read_json(path: &Path, shown: &str) -> Result<Value, String> {
         Ok(raw) if raw.trim().is_empty() => Ok(Value::Null),
         Ok(raw) => serde_json::from_str(&raw)
             .map_err(|e| format!("{shown} is not valid JSON ({e}); fix it first, init won't overwrite it")),
-        Err(_) => Ok(Value::Null),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(format!("can't read {shown} ({e}); fix it first, init won't overwrite it")),
     }
 }
 
@@ -131,7 +132,14 @@ fn merge_event_map(
     let mut map = as_object(existing.unwrap_or(Value::Null), shown)?;
     for list in map.values_mut() {
         if let Some(arr) = list.as_array_mut() {
-            arr.retain(|g| !is_aspc_group(g));
+            // Take out aspc's own commands only; a group someone shares with
+            // their own hooks keeps those, and goes only when nothing is left.
+            for g in arr.iter_mut().filter(|g| is_aspc_group(g)) {
+                if let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) {
+                    hs.retain(|h| !h.get("command").and_then(Value::as_str).is_some_and(is_aspc_command));
+                }
+            }
+            arr.retain(|g| g.get("hooks").and_then(Value::as_array).is_none_or(|hs| !hs.is_empty()));
         }
     }
     for (event, group) in groups {
@@ -256,16 +264,24 @@ function call(tool, args = {{}}) {{
 
 export const Aspc = async ({{ client }}) => {{
   const continued = new Set();
+  // Notes from the check before a call, handed to the agent with its result
+  // (OpenCode has no way to add text before a tool runs).
+  const pending = new Map();
   return {{
     "tool.execute.before": async (input, output) => {{
       if (!EVENTS.has("pre_tool")) return;
       const r = aspc("pre_tool", call(input.tool, output.args));
       if (r.block) throw new Error(r.block);
+      if (r.context && input.callID) pending.set(input.callID, r.context);
     }},
     "tool.execute.after": async (input, output) => {{
-      if (!EVENTS.has("post_tool")) return;
-      const r = aspc("post_tool", call(input.tool, input.args ?? output.args));
-      const note = [r.block, r.context].filter(Boolean).join("\n\n");
+      const notes = [pending.get(input.callID)];
+      pending.delete(input.callID);
+      if (EVENTS.has("post_tool")) {{
+        const r = aspc("post_tool", call(input.tool, input.args ?? output.args));
+        notes.push(r.block, r.context);
+      }}
+      const note = notes.filter(Boolean).join("\n\n");
       if (note) output.output = `${{output.output ?? ""}}\n\n${{note}}`;
     }},
     event: async ({{ event }}) => {{
@@ -279,7 +295,13 @@ export const Aspc = async ({{ client }}) => {{
       const r = aspc("turn_end", {{ stop_hook_active: false }});
       if (r.block && id) {{
         continued.add(id);
-        await client.session.prompt({{ path: {{ id }}, body: {{ parts: [{{ type: "text", text: r.block }}] }} }});
+        try {{
+          await client.session.prompt({{ path: {{ id }}, body: {{ parts: [{{ type: "text", text: r.block }}] }} }});
+        }} catch (e) {{
+          // Not delivered: the next idle checks again instead of skipping.
+          continued.delete(id);
+          throw e;
+        }}
       }}
     }},
   }};
@@ -291,11 +313,14 @@ export const Aspc = async ({{ client }}) => {{
 /// Writes a file aspc owns in full, unless the user has their own file there.
 fn write_owned(root: &Path, rel: &str, text: &str, exec: bool, written: &mut Vec<String>) -> Result<(), String> {
     let path = root.join(rel);
-    if let Ok(cur) = fs::read_to_string(&path) {
-        if !cur.contains(MARK) {
+    match fs::read_to_string(&path) {
+        Ok(cur) if !cur.contains(MARK) => {
             eprintln!("warning: {rel} exists and isn't aspc's; init left it alone (add aspc to it by hand)");
             return Ok(());
         }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("can't read {rel} ({e}); init won't overwrite it")),
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -327,12 +352,19 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
     write_owned(root, ".aspc/hook.sh", &hook_script(spec_rel), true, &mut written)?;
     // Approvals and the Cline marker are local state, never committed.
     let ignore = root.join(".aspc/.gitignore");
-    let mut text = std::fs::read_to_string(&ignore).unwrap_or_default();
+    let mut text = match std::fs::read_to_string(&ignore) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("can't read .aspc/.gitignore ({e})")),
+    };
     let missing: Vec<&str> = ["approvals", ".cline-stop"]
         .into_iter()
         .filter(|l| !text.lines().any(|x| x.trim() == *l))
         .collect();
     if !missing.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
         for l in missing {
             text.push_str(l);
             text.push('\n');
@@ -361,8 +393,24 @@ pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&st
                 written.push(".agents/hooks.json".into());
             }
             "cline" => {
-                for (name, body) in cline_scripts(&events) {
-                    write_owned(root, &format!(".clinerules/hooks/{name}"), &body, true, &mut written)?;
+                let wanted = cline_scripts(&events);
+                for (name, body) in &wanted {
+                    write_owned(root, &format!(".clinerules/hooks/{name}"), body, true, &mut written)?;
+                }
+                // A hook aspc wrote earlier for an event that's no longer
+                // wired goes, so a fresh init and a re-init behave the same.
+                // Scripts without aspc's mark are the user's and stay.
+                let all = ["pre_tool", "write", "turn_end"].map(String::from);
+                for (name, _) in cline_scripts(&all) {
+                    if wanted.iter().any(|(n, _)| *n == name) {
+                        continue;
+                    }
+                    let rel = format!(".clinerules/hooks/{name}");
+                    let path = root.join(&rel);
+                    if fs::read_to_string(&path).is_ok_and(|t| t.contains(MARK)) {
+                        fs::remove_file(&path).map_err(|e| format!("can't remove {rel}: {e}"))?;
+                        written.push(format!("{rel} (removed)"));
+                    }
                 }
             }
             "opencode" => {
@@ -438,4 +486,59 @@ mod tests {
         let js = opencode_plugin(&evs(&["pre_tool", "write"]));
         assert!(js.contains("new Set([\"pre_tool\", \"post_tool\"])"));
     }
+
+    #[test]
+    fn shared_groups_keep_the_users_hooks() {
+        let existing = json!({ "hooks": { "PreToolUse": [
+            { "matcher": "*", "hooks": [
+                { "type": "command", "command": "sh .aspc/hook.sh codex pre_tool" },
+                { "type": "command", "command": "./lint.sh" }
+            ] }
+        ] } });
+        let v = merge_codex(existing, &evs(&[]), Some("")).unwrap();
+        let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(pre[0]["hooks"][0]["command"], "./lint.sh");
+    }
+
+    #[test]
+    fn unreadable_files_are_not_overwritten() {
+        let d = std::env::temp_dir().join(format!("aspc-targets-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("hooks.json");
+        std::fs::write(&p, b"{\"a\": \"\xff\"}").unwrap();
+        assert!(read_json(&p, "hooks.json").is_err());
+        assert_eq!(read_json(&d.join("missing.json"), "missing.json").unwrap(), Value::Null);
+        let mut w = Vec::new();
+        let rel = "PreToolUse";
+        std::fs::write(d.join(rel), b"#!/bin/sh\n# mine \xff\n").unwrap();
+        assert!(write_owned(&d, rel, "new", false, &mut w).is_err());
+        assert_eq!(std::fs::read(d.join(rel)).unwrap(), b"#!/bin/sh\n# mine \xff\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reinit_tidies_gitignore_and_old_cline_hooks() {
+        let d = std::env::temp_dir().join(format!("aspc-targets-re-{}", std::process::id()));
+        std::fs::create_dir_all(d.join(".aspc")).unwrap();
+        std::fs::write(d.join(".aspc/.gitignore"), "baseline").unwrap();
+        let both = crate::parser::parse_spec(
+            "config:\n  targets: cline\nlayer app src/**:\n  !regex TODO -> x\non write:\n  check\non pre_tool:\n  prompt \"careful\"\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        init_targets(&both, &d, "repo.aspc", None).unwrap();
+        let ignore = std::fs::read_to_string(d.join(".aspc/.gitignore")).unwrap();
+        assert!(ignore.lines().any(|l| l == "baseline") && ignore.lines().any(|l| l == "approvals"), "{ignore}");
+        assert!(d.join(".clinerules/hooks/PostToolUse").exists());
+        std::fs::write(d.join(".clinerules/hooks/Mine"), "#!/bin/sh\n").unwrap();
+        let pre_only = crate::parser::parse_spec("config:\n  targets: cline\non pre_tool:\n  prompt \"careful\"\n", "repo.aspc").unwrap();
+        init_targets(&pre_only, &d, "repo.aspc", None).unwrap();
+        assert!(!d.join(".clinerules/hooks/PostToolUse").exists());
+        assert!(d.join(".clinerules/hooks/PreToolUse").exists());
+        assert!(d.join(".clinerules/hooks/Mine").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }

@@ -45,6 +45,24 @@ only Claude Code.
   these paths in a subfolder.
 - `CLAUDE.md` gets the `@AGENTS.md` line only when Claude Code is a target.
 
+- Review fixes: an approval code covers the exact edit text and the task, so a
+  changed edit needs a new approval; `.aspc/approvals` is locked while it is
+  read and rewritten, and an approval only counts once it has been removed;
+  `aspc approve` is refused with extra spaces, options or a path too.
+- Each file in a Codex patch is checked with its own text, so a rule about
+  one file, or a new `aspc-allow` in one file, isn't hidden by another file.
+- Settings folders (`.codex/`, `.clinerules/hooks/`, `opencode.json`, ...) are
+  protected at any depth, for projects below the repository root, in hooks and
+  in `aspc diff`.
+- A timed-out `run` command is stopped with everything it started, and the
+  hook replies on time even if a background program keeps its output open.
+- Cline: "sent back once" is kept per task, and counts failing `run` commands.
+- `init` keeps your own hooks that share a group with aspc's, won't overwrite a
+  settings file it can't read, removes Cline hooks it wrote for events no
+  longer used, and adds a line break before new `.gitignore` lines.
+- OpenCode: notes from the check before a tool call reach the agent with the
+  call's result, and a send-back that fails to reach OpenCode is tried again.
+
 ## Docs
 - README: a Numbers section with measured check and hook times, the size of
   the AGENTS.md block against plain AGENTS.md rules, and the binary size.

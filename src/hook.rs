@@ -53,6 +53,9 @@ pub struct HookEvent {
     pub client: Client,
     /// Other files the same tool call changes (a Codex patch can touch several).
     pub extra_paths: Vec<String>,
+    /// What the call adds to and removes from each of `extra_paths`, in the
+    /// same order (`file`, `replaced`).
+    pub extra_edits: Vec<(Option<String>, Option<String>)>,
     /// The tool's result, when the payload carries it (Antigravity PostToolUse).
     pub prior_result: Option<String>,
     /// The tool's task id, where it sends one (Cline).
@@ -91,7 +94,7 @@ impl HookEvent {
         }
 
         let mut raw_path;
-        let mut patch_paths: Vec<String> = Vec::new();
+        let mut patch_files: Vec<harness::PatchFile> = Vec::new();
         let cwd = str_field(&v, "cwd");
         if let Some(name) = str_field(&v, "hook_event_name") {
             // Claude Code, Codex and Z Code
@@ -130,9 +133,7 @@ impl HookEvent {
             if raw_tool.as_deref() == Some("apply_patch") {
                 let text = ev.cmd.take().unwrap_or_default();
                 if let Some(p) = harness::parse_apply_patch(&text) {
-                    patch_paths = p.paths;
-                    ev.file = Some(p.added);
-                    ev.replaced = Some(p.removed);
+                    patch_files = p.files;
                 }
             }
         } else if v.get("hookEventName").is_some() {
@@ -160,13 +161,20 @@ impl HookEvent {
                 _ => p,
             }
         };
-        if !patch_paths.is_empty() {
-            let mut all = patch_paths.into_iter().map(anchor);
-            raw_path = all.next();
-            ev.extra_paths = all
-                .map(|p| paths::normalize_event_path(root, &p))
-                .filter(|p| !p.is_empty())
-                .collect();
+        // Each file of a patch keeps its own text: the first is the event's,
+        // the rest are checked one by one in `run_hook`.
+        let mut files = patch_files.into_iter();
+        if let Some(first) = files.next() {
+            raw_path = Some(anchor(first.path));
+            ev.file = Some(first.added);
+            ev.replaced = Some(first.removed);
+            for f in files {
+                let p = paths::normalize_event_path(root, &anchor(f.path));
+                if !p.is_empty() {
+                    ev.extra_paths.push(p);
+                    ev.extra_edits.push((Some(f.added), Some(f.removed)));
+                }
+            }
         }
         harness::resolve_post_tool(&mut ev);
         harness::cline_completion(&root.given, &mut ev);
@@ -482,7 +490,7 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
     if tool == "Bash" {
         if let Some(cmd) = ev.cmd.as_deref() {
             // Only the user approves; an agent approving itself isn't approval.
-            if cmd.contains("aspc approve") || cmd.contains(".aspc/approvals") {
+            if runs_aspc_approve(cmd) || cmd.contains(".aspc/approvals") {
                 verdict.deny("only the user approves aspc asks, by running `aspc approve` in their own terminal");
                 return;
             }
@@ -509,6 +517,26 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
             }
         }
     }
+}
+
+/// Does this shell command run `aspc ... approve`? Looks at each simple
+/// command for an `aspc` program (any path, quoted or not) with an `approve`
+/// word after it, so extra spaces, global options (`aspc --root . approve`)
+/// or `env aspc approve` don't slip past. A command that builds the words at
+/// run time can still hide it; that limit is in the docs.
+fn runs_aspc_approve(cmd: &str) -> bool {
+    cmd.split([';', '&', '|', '\n', '(', ')', '`', '{', '}'])
+        .any(|part| {
+            let words: Vec<String> = part
+                .split_whitespace()
+                .map(|w| w.trim_matches(|c| c == '"' || c == '\'' || c == '\\').to_string())
+                .collect();
+            words.iter().position(|w| {
+                let name = w.rsplit(['/', '\\']).next().unwrap_or(w);
+                name == "aspc" || name == "aspc.exe"
+            })
+            .is_some_and(|i| words[i + 1..].iter().any(|w| w == "approve"))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,6 +1183,20 @@ fn tail(text: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Stops a timed-out `run` command and everything it started.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The command leads its own process group (see `exec_runs`).
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
     for cmd in verdict.run.clone() {
         let mut command = if cfg!(windows) {
@@ -1171,31 +1213,39 @@ pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Its own process group, so a timeout stops everything it started.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let result = match command.spawn() {
             Err(e) => RunResult { cmd: cmd.clone(), ok: false, status: None, output_tail: format!("could not start: {e}") },
             Ok(mut child) => {
-                let mut out = child.stdout.take();
-                let mut err = child.stderr.take();
-                let t_out = std::thread::spawn(move || {
-                    let mut s = String::new();
-                    if let Some(o) = out.as_mut() {
-                        let _ = o.read_to_string(&mut s);
-                    }
-                    s
-                });
-                let t_err = std::thread::spawn(move || {
-                    let mut s = String::new();
-                    if let Some(e) = err.as_mut() {
-                        let _ = e.read_to_string(&mut s);
-                    }
-                    s
-                });
+                // Readers hand their text over a channel, so a program left
+                // running in the background with the pipes open can't hold
+                // the hook's reply past the timeout.
+                let (tx, rx) = std::sync::mpsc::channel::<(u8, String)>();
+                for (i, pipe) in [
+                    child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>),
+                    child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut s = String::new();
+                        if let Some(mut p) = pipe {
+                            let _ = p.read_to_string(&mut s);
+                        }
+                        let _ = tx.send((i as u8, s));
+                    });
+                }
+                drop(tx);
                 let start = Instant::now();
                 let status = loop {
                     match child.try_wait() {
                         Ok(Some(st)) => break Some(st),
                         Ok(None) if start.elapsed() >= timeout => {
-                            let _ = child.kill();
+                            kill_tree(&mut child);
                             let _ = child.wait();
                             break None;
                         }
@@ -1203,7 +1253,23 @@ pub fn exec_runs(verdict: &mut HookVerdict, root: &Path, timeout: Duration) {
                         Err(_) => break None,
                     }
                 };
-                let text = format!("{}{}", t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default());
+                // Collect what's there, waiting a moment at most.
+                let grace = Instant::now() + Duration::from_millis(500);
+                let mut parts = [String::new(), String::new()];
+                let mut cut = false;
+                for _ in 0..2 {
+                    match rx.recv_timeout(grace.saturating_duration_since(Instant::now())) {
+                        Ok((i, s)) => parts[usize::from(i)] = s,
+                        Err(_) => {
+                            cut = true;
+                            break;
+                        }
+                    }
+                }
+                let mut text = format!("{}{}", parts[0], parts[1]);
+                if cut {
+                    text.push_str("\n(output cut: a program it started is still writing)");
+                }
                 match status {
                     Some(st) => RunResult { cmd: cmd.clone(), ok: st.success(), status: st.code(), output_tail: tail(&text, 30) },
                     None => RunResult {
@@ -1372,12 +1438,14 @@ pub fn run_hook(
     let ev = HookEvent::from_json(input, cli_event, root)?;
     let mut verdict = eval_hook(spec, &ev, root);
     // A call that changes several files (a Codex patch) is checked for each.
-    for extra in &ev.extra_paths {
+    for (i, extra) in ev.extra_paths.iter().enumerate() {
+        let (file, replaced) = ev.extra_edits.get(i).cloned().unwrap_or((None, None));
         let one = HookEvent {
             path: Some(extra.clone()),
             extra_paths: Vec::new(),
-            file: None,
-            replaced: None,
+            extra_edits: Vec::new(),
+            file,
+            replaced,
             ..ev.clone()
         };
         verdict.merge(eval_hook(spec, &one, root));
@@ -1400,14 +1468,15 @@ pub fn run_hook(
             verdict.approval = Some(code);
         }
     }
-    // Cline: block finishing a task once in a row, as Stop does elsewhere.
-    if ev.client == Client::Cline && ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse") {
-        harness::cline_mark_stop(&root.given, &ev, verdict.blocks());
-    }
     if let Some(timeout) = exec_run {
         if !verdict.decision.eq("deny") {
             exec_runs(&mut verdict, &root.given, timeout);
         }
+    }
+    // Cline: block finishing a task once in a row, as Stop does elsewhere.
+    // After the `run` commands, so a failing one counts too.
+    if ev.client == Client::Cline && ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse") {
+        harness::cline_mark_stop(&root.given, &ev, verdict.blocks());
     }
     Ok(render(&verdict, &ev, format))
 }
@@ -1783,6 +1852,105 @@ mod tests {
         run_hook(&s, "pre_tool", &other, &r, Format::Cline, None).unwrap();
         let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, None).unwrap();
         assert!(out.contains("\"cancel\":true"), "{out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_tasks_keep_their_own_send_back() {
+        let (r, d) = root();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "TODO\n").unwrap();
+        let s = spec("layer app src/**:\n  !regex TODO -> an issue link\non turn_end:\n  check\n");
+        let finish = |t: &str| {
+            json!({"hookName": "PreToolUse", "taskId": t,
+                "preToolUse": {"tool": "attempt_completion", "parameters": {"result": "done"}}})
+            .to_string()
+        };
+        let other = |t: &str| {
+            json!({"hookName": "PreToolUse", "taskId": t,
+                "preToolUse": {"tool": "read_file", "parameters": {"path": "src/a.ts"}}})
+            .to_string()
+        };
+        let cancels = |input: &str| run_hook(&s, "pre_tool", input, &r, Format::Cline, None).unwrap().0.contains("\"cancel\":true");
+        assert!(cancels(&finish("t1")));
+        // Another task's calls don't touch t1's marker, and t2 isn't waived.
+        assert!(!cancels(&other("t2")));
+        assert!(cancels(&finish("t2")));
+        assert!(!cancels(&finish("t1")), "t1 was already sent back once");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cline_send_back_counts_failing_runs() {
+        let (r, d) = root();
+        let s = spec("cmds:\n  bad: \"exit 1\"\non turn_end:\n  run bad\n");
+        let finish = json!({"hookName": "PreToolUse", "taskId": "t1",
+            "preToolUse": {"tool": "attempt_completion", "parameters": {"result": "done"}}}).to_string();
+        let t = Some(Duration::from_secs(10));
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, t).unwrap();
+        assert!(out.contains("\"cancel\":true"), "{out}");
+        let (out, _) = run_hook(&s, "pre_tool", &finish, &r, Format::Cline, t).unwrap();
+        assert!(out.contains("\"cancel\":false"), "sent back once only: {out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_timeout_stops_background_children_too() {
+        let (r, d) = root();
+        let s = spec("cmds:\n  slow: \"sleep 20 & wait\"\non write:\n  run slow\n");
+        let input = claude("PostToolUse", "Write", json!({"file_path": "a.txt"}));
+        let start = Instant::now();
+        let (out, _) = run_hook(&s, "write", &input, &r, Format::Auto, Some(Duration::from_millis(300))).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert!(out.contains("timed out"), "{out}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn self_approval_is_refused_in_any_spelling() {
+        for cmd in [
+            "aspc approve 0123abcd",
+            "aspc  approve 0123abcd",
+            "aspc\tapprove 0123abcd",
+            "aspc --root . approve 0123abcd",
+            "/usr/local/bin/aspc --spec repo.aspc approve 0123abcd",
+            "env aspc approve 0123abcd",
+            "true && \"aspc\" approve 0123abcd",
+        ] {
+            assert!(runs_aspc_approve(cmd), "{cmd}");
+        }
+        for cmd in ["aspc check", "echo approve; aspc check", "npm run approve"] {
+            assert!(!runs_aspc_approve(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn each_patch_file_is_checked_with_its_own_text() {
+        let (r, d) = root();
+        let s = spec("on pre_tool:\n  if path in src/b.ts and \"TODO\" in file: deny\n");
+        let deny = |patch: &str| {
+            let (out, _) = run_hook(&s, "pre_tool", &claude("PreToolUse", "apply_patch", json!({"command": patch})), &r, Format::Codex, None).unwrap();
+            out.contains("\"deny\"")
+        };
+        let a_first = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Update File: src/b.ts\n@@\n-c\n+TODO\n*** End Patch";
+        let b_first = "*** Begin Patch\n*** Update File: src/b.ts\n@@\n-c\n+TODO\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** End Patch";
+        let todo_in_a = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+TODO\n*** Update File: src/b.ts\n@@\n-c\n+d\n*** End Patch";
+        assert!(deny(a_first));
+        assert!(deny(b_first));
+        assert!(!deny(todo_in_a), "TODO in another file isn't b.ts's");
+        // Taking an exception out of one file doesn't hide a new one in another.
+        if !architect_mode() {
+            let s = spec("layer app src/**:\n  !regex TODO -> an issue link\n");
+            let patch = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x // aspc-allow app/regex: old\n+x\n*** Update File: src/b.ts\n@@\n-y\n+y // aspc-allow app/regex: new\n*** End Patch";
+            let ev = HookEvent::from_json(&claude("PreToolUse", "apply_patch", json!({"command": patch})), "pre_tool", &r).unwrap();
+            let mut v = eval_hook(&s, &ev, &r);
+            for (i, p) in ev.extra_paths.iter().enumerate() {
+                let (file, replaced) = ev.extra_edits[i].clone();
+                v.merge(eval_hook(&s, &HookEvent { path: Some(p.clone()), extra_paths: vec![], extra_edits: vec![], file, replaced, ..ev.clone() }, &r));
+            }
+            assert_eq!(v.decision, "ask", "{v:?}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 

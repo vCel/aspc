@@ -6,7 +6,7 @@ rule break. Each time is the median of several runs, process start included.
     python3 bench/speed.py target/release/aspc /tmp/spec.aspc 3000
 """
 import shutil, os, subprocess, sys, time, statistics, json, tempfile, random
-B = sys.argv[1]; spec = open(sys.argv[2]).read(); N = int(sys.argv[3])
+B = os.path.abspath(sys.argv[1]); spec = open(sys.argv[2]).read(); N = int(sys.argv[3])
 d = tempfile.mkdtemp(); subprocess.run(["git","init","-q"],cwd=d)
 open(os.path.join(d,"repo.aspc"),"w").write(spec)
 random.seed(1)

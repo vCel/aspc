@@ -194,8 +194,13 @@ change them are blocked. To change them yourself, set `ASPC_ARCHITECT=1`:
 ```sh
 # edit repo.aspc, then:
 aspc init
-ASPC_ARCHITECT=1 git commit -am "Update aspc rules"
+ASPC_ARCHITECT=1 git add -A && ASPC_ARCHITECT=1 git commit -m "Update aspc rules"
 ```
+
+`aspc init` can write new settings files (for example `.codex/hooks.json`
+when you add a target). `git add -A` stages those too, where `git commit -a`
+would leave them out; check `git status` first if you have other work in
+progress.
 
 ## Tools without hooks
 
