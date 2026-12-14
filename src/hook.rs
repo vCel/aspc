@@ -60,6 +60,8 @@ pub struct HookEvent {
     pub prior_result: Option<String>,
     /// The tool's task id, where it sends one (Cline).
     pub task_id: Option<String>,
+    /// The session's transcript file, where the tool sends one (Codex).
+    pub transcript: Option<String>,
 }
 
 /// Is this (normalized) tool one that edits files?
@@ -100,6 +102,7 @@ impl HookEvent {
             // Claude Code, Codex and Z Code
             ev.client_event = Some(name);
             ev.client = Client::ClaudeLike;
+            ev.transcript = str_field(&v, "transcript_path");
             let raw_tool = str_field(&v, "tool_name");
             ev.tool = raw_tool.as_deref().map(harness::normalize_tool);
             ev.stop_hook_active = v.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
@@ -544,8 +547,12 @@ fn runs_aspc(cmd: &str, sub: &str) -> bool {
     // `a'pp'rove` and `as"pc"` run the same program; undo both first.
     let joined = cmd.replace("\\\r\n", "").replace("\\\n", "");
     let unquoted: String = joined.chars().filter(|c| *c != '"' && *c != '\'').collect();
+    // A redirection (`>/dev/null`, `2>&1`, `< in`) belongs to the command it
+    // sits in, so take it out instead of splitting there.
+    let redirect = regex::Regex::new(r"[0-9]*(<>|>>|>\||<<<|<<|[<>])&?[ \t]*[^ \t;&|()<>`{}\n]*").unwrap();
+    let unquoted = redirect.replace_all(&unquoted, " ");
     unquoted
-        .split([';', '&', '|', '\n', '(', ')', '`', '{', '}', '<', '>'])
+        .split([';', '&', '|', '\n', '(', ')', '`', '{', '}'])
         .any(|part| {
             let words: Vec<&str> = part.split_whitespace().collect();
             words
@@ -1377,6 +1384,11 @@ fn natively_asked(spec: &Spec, verdict: &HookVerdict, ev: &HookEvent, fmt: Forma
     if tool == "opencode" && ev.cmd.as_deref().is_some_and(|c| cmd_segments(c).len() > 1) {
         return false;
     }
+    // Codex reads its rules at session start; a session older than them
+    // won't ask.
+    if tool == "codex" && !crate::native::codex_rules_loaded(root, ev.transcript.as_deref()) {
+        return false;
+    }
     verdict.config_asks.iter().all(|r| crate::native::covers(root, tool, r))
 }
 
@@ -1848,8 +1860,16 @@ mod tests {
         let s = spec("config:\n  ask: \"Bash(npm install:*)\"\n");
         crate::native::write_native(&r.given, "MARK", &s.config.ask, &[], true, true).unwrap();
         let input = claude("PreToolUse", "Bash", json!({"command": "npm install left-pad"}));
-        // Codex's own rules prompt, so the hook lets the command through.
+        // A Codex session that started before init hasn't loaded the rules.
         let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::Codex, None).unwrap();
+        assert!(out.contains("aspc approve"), "{out}");
+        // One that started after does, so its own prompt handles the ask.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let transcript = r.given.join("session.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let mut fresh: Value = serde_json::from_str(&input).unwrap();
+        fresh["transcript_path"] = json!(transcript.to_str().unwrap());
+        let (out, _) = run_hook(&s, "pre_tool", &fresh.to_string(), &r, Format::Codex, None).unwrap();
         assert!(!out.contains("permissionDecision"), "{out}");
         let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::OpenCode, None).unwrap();
         assert!(!out.contains("block"), "{out}");
@@ -2111,6 +2131,10 @@ mod tests {
         assert!(runs_aspc("aspc --spec other.aspc init", "init"));
         assert!(runs_aspc("cd sub && ./bin/aspc init --targets all", "init"));
         assert!(!runs_aspc("git init && aspc check", "init"));
+        for cmd in ["aspc >/dev/null init", "aspc 2>&1 init", "aspc </dev/null approve 0123abcd", "aspc > out approve 0123abcd"] {
+            assert!(runs_aspc(cmd, "init") || runs_aspc(cmd, "approve"), "{cmd}");
+        }
+        assert!(!runs_aspc("aspc check > init", "init"));
     }
 
     #[test]

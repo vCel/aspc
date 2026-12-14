@@ -421,7 +421,10 @@ permission settings, and the tool shows its own approval prompt:
 - **Codex:** `.codex/rules/aspc.rules`, one `prefix_rule` per rule, with
   `prompt` for `ask` and `forbidden` for `deny`. Codex rules cover shell
   commands only, and only `Bash(<words>:*)` rules convert exactly. Codex loads
-  project rules once you trust the project.
+  project rules once you trust the project, at the start of a session, so the
+  hook leaves an ask to Codex only when the session's transcript is newer than
+  the rules file; a session started before `init` (or one that sends no
+  transcript) uses `aspc approve`. Restart Codex after `init`.
 - **OpenCode:** the `permissions` list in `opencode.json` (or
   `opencode.jsonc` if it's plain JSON), with `shell`, `edit` and `read`
   entries. aspc's entries go last, so they win over a broad `allow` of yours,
@@ -431,7 +434,10 @@ permission settings, and the tool shows its own approval prompt:
   into a prompt; aspc's hook handles that ask instead. One exception: a deny
   of yours that is exactly the same as one aspc wrote is taken for aspc's and
   replaced on the next `init`, so give your own a different resource. A
-  `prefix *` shell rule also gets an entry for the bare command. The hook
+  `prefix *` shell rule also gets an entry for the bare command, and a path
+  rule with no folder gets one for the file at the root. If any agent in the
+  config has its own rules that could allow the action, the hook keeps the ask
+  with `aspc approve`, since it can't tell which agent is running. The hook
   hands an ask to OpenCode or Codex only while their settings still hold it,
   with nothing of yours after it; otherwise `aspc approve` is used. A settings
   file init can't read is left alone, and what aspc wrote there stays
