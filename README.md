@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/vCel/aspc/actions/workflows/rust.yml"><img alt="CI" src="https://github.com/vCel/aspc/actions/workflows/rust.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="docs/assets/badge-license.svg"></a>
-  <a href="Cargo.toml"><img alt="Rust 2021 edition" src="docs/assets/badge-rust.svg"></a>
+  <a href="Cargo.toml"><img alt="Rust 2024 edition" src="docs/assets/badge-rust.svg"></a>
   <a href="CHANGELOG.md"><img alt="Version 0.13.0" src="docs/assets/badge-version.svg"></a>
   <a href="docs/GETTING_STARTED.md"><img alt="Works with 6 coding tools" src="docs/assets/badge-agents.svg"></a>
 </p>

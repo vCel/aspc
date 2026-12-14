@@ -69,14 +69,13 @@ impl RootPaths {
             }
         }
         // The file may not exist yet; try canonicalizing its nearest existing parent.
-        if let Some(parent) = abs.parent() {
-            if let Ok(cp) = std::fs::canonicalize(parent) {
+        if let Some(parent) = abs.parent()
+            && let Ok(cp) = std::fs::canonicalize(parent) {
                 let full = cp.join(abs.file_name().unwrap_or_default());
                 if let Ok(rel) = full.strip_prefix(&self.canon) {
                     return Ok(to_posix(rel));
                 }
             }
-        }
         Err(to_posix(&abs))
     }
 

@@ -147,13 +147,12 @@ fn remove_block(text: &str, begin: &str, end: &str) -> Option<String> {
 
 /// Replaces the managed block in `text`, or appends it.
 fn upsert_block(text: &str, begin: &str, end: &str, block: &str) -> String {
-    if let (Some(b), Some(e)) = (text.find(begin), text.find(end)) {
-        if b < e {
+    if let (Some(b), Some(e)) = (text.find(begin), text.find(end))
+        && b < e {
             let after = e + end.len();
             let after = if text[after..].starts_with('\n') { after + 1 } else { after };
             return format!("{}{block}{}", &text[..b], &text[after..]);
         }
-    }
     if text.is_empty() {
         block.to_string()
     } else if text.ends_with("\n\n") {

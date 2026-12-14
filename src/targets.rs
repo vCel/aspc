@@ -490,11 +490,10 @@ fn retire(root: &Path, tool: &str, written: &mut Vec<String>) -> Result<(), Stri
         "zcode" => retire_json(root, ".zcode/config.json", written, |v| {
             let shown = ".zcode/config.json";
             let mut top = as_object(v, shown)?;
-            if let Some(hooks) = top.get_mut("hooks").and_then(Value::as_object_mut) {
-                if let Some(evmap) = hooks.remove("events") {
+            if let Some(hooks) = top.get_mut("hooks").and_then(Value::as_object_mut)
+                && let Some(evmap) = hooks.remove("events") {
                     hooks.insert("events".into(), merge_event_map(Some(evmap), &[], shown)?);
                 }
-            }
             Ok(Value::Object(top))
         }),
         "antigravity" => retire_json(root, ".agents/hooks.json", written, |v| merge_antigravity(v, &[], None)),

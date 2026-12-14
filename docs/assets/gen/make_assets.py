@@ -208,7 +208,7 @@ if __name__ == "__main__":
         write(f"how-it-works-{th}.svg", diagram(th))
         write(f"speed-{th}.svg", chart(th))
     write("badge-license.svg", badge("license", "MIT", "#007ec6"))
-    write("badge-rust.svg", badge("rust", "2021 edition", "#b7410e"))
+    write("badge-rust.svg", badge("rust", "2024 edition", "#b7410e"))
     cargo = (OUT.parent.parent / "Cargo.toml").read_text()
     version = re.search(r'^version = "([^"]+)"', cargo, re.M).group(1)
     write("badge-version.svg", badge("version", version, "#4c1"))

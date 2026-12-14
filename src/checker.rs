@@ -865,12 +865,11 @@ pub fn prune_baseline(spec: &Spec, root: &Path) -> Result<(usize, usize), String
     let mut keep = Vec::new();
     for v in run_check_raw(spec, root)?.into_iter().filter(|v| v.allowed.is_none()) {
         let k = baseline_key(&v);
-        if let Some(n) = base.get_mut(&k) {
-            if *n > 0 {
+        if let Some(n) = base.get_mut(&k)
+            && *n > 0 {
                 *n -= 1;
                 keep.push(k);
             }
-        }
     }
     if before > 0 {
         write_baseline(root, &keep)?;
@@ -1199,11 +1198,10 @@ pub fn run_diff(spec_path: &Path, root: &Path, opts: &DiffOpts) -> Result<Vec<Vi
     let mut fields = status.split('\0').filter(|f| !f.is_empty());
     while let Some(kind) = fields.next() {
         if kind.starts_with('R') || kind.starts_with('C') {
-            if let (Some(old), Some(new)) = (fields.next(), fields.next()) {
-                if kind.starts_with('R') {
+            if let (Some(old), Some(new)) = (fields.next(), fields.next())
+                && kind.starts_with('R') {
                     renames.insert(new.to_string(), old.to_string());
                 }
-            }
         } else {
             fields.next();
         }

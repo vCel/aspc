@@ -139,11 +139,10 @@ fn load(spec: &Path, root: &Path) -> Result<ast::Spec, ExitCode> {
 
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
-    if cli.spec.is_relative() {
-        if let Ok(cwd) = std::env::current_dir() {
+    if cli.spec.is_relative()
+        && let Ok(cwd) = std::env::current_dir() {
             cli.spec = paths::clean(&cwd.join(&cli.spec));
         }
-    }
 
     match cli.command {
         // Needs no spec, so it works even when repo.aspc doesn't load.

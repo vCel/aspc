@@ -6,6 +6,8 @@
   settings. Default `on`.
 
 ## Changed
+- Rust edition 2024 (was 2021). Building aspc now needs Rust 1.90 or
+  newer, set as `rust-version` in `Cargo.toml`.
 - Before handing an ask to Codex's or OpenCode's own prompt, aspc checks that
   their settings still hold the rule, and asks itself if they don't.
 - `aspc init` takes out what it set up for tools no longer in `targets:`:

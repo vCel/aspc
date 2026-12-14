@@ -253,11 +253,10 @@ fn load_spec_inner(
                     })
                     .collect();
             }
-            if let Some(rep) = &rule.replacement {
-                if let Some(aliased) = aliases_snapshot.get(rep) {
+            if let Some(rep) = &rule.replacement
+                && let Some(aliased) = aliases_snapshot.get(rep) {
                     rule.replacement = Some(aliased.clone());
                 }
-            }
         }
     }
 
@@ -542,18 +541,16 @@ fn validate_uses(spec: &Spec) -> Result<(), String> {
 fn validate_stmts(stmts: &[HookStmt], param: Option<&str>, spec: &Spec, ctx: &str) -> Result<(), String> {
     let mut err: Option<String> = None;
     for_each_action(stmts, &mut |line, a| {
-        if err.is_none() {
-            if let Err(e) = validate_action(a, spec) {
+        if err.is_none()
+            && let Err(e) = validate_action(a, spec) {
                 err = Some(format!("{ctx}, line {line}: {e}"));
             }
-        }
     });
     for_each_condition(stmts, &mut |line, c| {
-        if err.is_none() {
-            if let Err(e) = validate_condition(c, param, spec) {
+        if err.is_none()
+            && let Err(e) = validate_condition(c, param, spec) {
                 err = Some(format!("{ctx}, line {line}: {e}"));
             }
-        }
     });
     err.map_or(Ok(()), Err)
 }
@@ -584,11 +581,10 @@ fn validate_action(action: &str, spec: &Spec) -> Result<(), String> {
     {
         return Ok(());
     }
-    if let Some(card) = a.strip_prefix("card.") {
-        if !card.is_empty() {
+    if let Some(card) = a.strip_prefix("card.")
+        && !card.is_empty() {
             return Ok(());
         }
-    }
     if let Some(rest) = a.strip_prefix("agent.").or_else(|| a.strip_prefix("skill.")) {
         if let Some((_, fallback)) = split_outside_quotes_once(rest, " or ") {
             return validate_action(fallback, spec);
@@ -607,11 +603,10 @@ fn validate_action(action: &str, spec: &Spec) -> Result<(), String> {
 }
 
 fn validate_value(token: &str, spec: &Spec) -> Result<(), String> {
-    if let Some((callee, _)) = parse_rule_call(token) {
-        if !spec.rules.contains_key(&callee) {
+    if let Some((callee, _)) = parse_rule_call(token)
+        && !spec.rules.contains_key(&callee) {
             return Err(format!("call to unknown rule `{callee}`"));
         }
-    }
     Ok(())
 }
 
@@ -1586,8 +1581,8 @@ pub fn unquote(s: &str) -> String {
 fn strip_comment(line: &str) -> &str {
     // In an unquoted `!regex` pattern quote marks are regex text, so only the
     // part after ` ->` is read with quotes in mind.
-    if let Some(r) = line.trim_start().strip_prefix("!regex ") {
-        if !starts_with_quote(r) {
+    if let Some(r) = line.trim_start().strip_prefix("!regex ")
+        && !starts_with_quote(r) {
             let base = line.len() - r.len();
             if let Some(p) = r.find(" ->") {
                 let cut = base + p + 3;
@@ -1598,7 +1593,6 @@ fn strip_comment(line: &str) -> &str {
             }
             return r.strip_suffix(" #").map_or(line, |s| &line[..base + s.len()]);
         }
-    }
     strip_comment_plain(line)
 }
 
