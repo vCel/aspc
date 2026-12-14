@@ -2,7 +2,7 @@
 
 Each example below takes a set of rules you might write in a plain
 `AGENTS.md`, then writes the same rules in aspc, and shows what changes.
-Every aspc spec here loads in aspc 0.12.1, and the outputs shown are what aspc
+Every aspc spec here loads in aspc 0.13.0, and the outputs shown are what aspc
 printed when we ran it.
 
 The short version:
@@ -25,7 +25,8 @@ Contents:
 5. [A monorepo with shared rules](#5-a-monorepo-with-shared-rules)
 6. [Adopting aspc in an existing repo](#6-adopting-aspc-in-an-existing-repo)
 7. [Putting it together: a desktop app](#7-putting-it-together-a-desktop-app)
-8. [Patterns for chaining](#8-patterns-for-chaining)
+8. [Splitting a spec across files](#8-splitting-a-spec-across-files)
+9. [Patterns for chaining](#9-patterns-for-chaining)
 
 ## 1. A layered app
 
@@ -521,7 +522,121 @@ on turn_end:
   and review hand-off never reach it; the agent hears about them only when
   they apply.
 
-## 8. Patterns for chaining
+## 8. Splitting a spec across files
+
+A platform team owns the design system's rules. Each app imports them whole,
+adds its own layers on top, and pulls in shared security and database rules.
+
+**As AGENTS.md**
+
+```md
+- src/ds is the design system. src/ds/tokens must not import from anywhere
+  else in the repo. src/ds/primitives may import tokens only.
+  src/ds/patterns may import primitives and tokens.
+- In src/ds/patterns, never use inline style=; use tokens.
+- src/features may import from src/ds/patterns only, not primitives or tokens.
+- src/app may import from features and src/ds/patterns.
+- Never hard-code API keys; read them from the environment.
+- In db/migrations, never DROP TABLE; add a new migration that renames the
+  table instead.
+```
+
+Every app that uses the design system copies the first four lines, and the
+copies drift apart when the platform team changes them.
+
+**As aspc**
+
+`specs/design-system.aspc`, owned by the platform team:
+
+```aspc
+layer tokens src/ds/tokens/**:
+  uses none
+layer primitives src/ds/primitives/**:
+  uses tokens
+layer patterns src/ds/patterns/**:
+  uses primitives, tokens
+  !ast style= -> "use tokens, not inline styles"
+```
+
+`specs/security.aspc`:
+
+```aspc
+layer secrets src/**/*.ts, src/**/*.tsx:
+  !regex (api|secret)_?key\s*=\s*["'] -> "read it from the environment" as hardcoded-key
+```
+
+`specs/migrations.aspc`:
+
+```aspc
+layer migrations db/migrations/**:
+  !regex DROP\s+TABLE -> "add a new migration that renames the table instead"
+```
+
+`repo.aspc`:
+
+```aspc
+use specs/design-system.aspc as ds
+load secrets from specs/security.aspc
+layer features src/features/**:
+  uses ds.patterns
+layer app src/app/**:
+  uses features, ds.patterns
+on write:
+  if path in db/migrations/**:
+    load specs/migrations.aspc
+  if check_fail:
+    deny
+on turn_end:
+  check
+```
+
+The three lines that reach other files each do something different:
+
+| Line | What it brings in | Names |
+|---|---|---|
+| `use specs/design-system.aspc as ds` | The whole spec: every layer, alias, snippet, rule and hook. | Layers, aliases and snippets get the `ds.` prefix: `ds.tokens`, `ds.primitives`, `ds.patterns`. Rules and hooks keep their names. |
+| `load secrets from specs/security.aspc` | Only the pieces named. | Unchanged: `secrets`. |
+| `load specs/migrations.aspc` inside `on write` | The whole spec, but only while that hook runs for a matching file. | Unchanged. |
+
+**What changes**
+
+- **The imported spec keeps its own layer chain.** Inside
+  `design-system.aspc` the layers say `uses tokens`; after the import aspc
+  reads that as `uses ds.tokens`, so the platform team writes plain names and
+  never needs to know the prefix.
+- **Local layers point across files.** `features` says `uses ds.patterns`,
+  which is a layer defined in another file. A wrong name stops the spec
+  loading, the same as a local one.
+- **One check covers all of it:**
+
+  ```
+  src/ds/tokens/bad.ts:1 [ds.tokens] uses ../../features/Pay (in layer features, not in: none)
+  src/features/Pay.tsx:1 [secrets] !regex (api|secret)_?key\s*=\s*["'] -> read it from the environment (id: hardcoded-key)
+  src/features/Pay.tsx:1 [features] uses ../ds/primitives/Box (in layer ds.primitives, not in: ds.patterns)
+  ```
+
+  The `[ds.tokens]` tag shows which file a broken rule came from.
+- **Migration rules load only when needed.** They stay out of the agent's
+  context until it writes in `db/migrations/`. Then the write hook adds the
+  migration layer to the context and checks the file:
+
+  ```
+  db/migrations/002.sql:1 [migrations] !regex DROP\s+TABLE -> add a new migration that renames the table instead
+  ```
+
+  `aspc check`, and so `turn_end` and CI, don't run rules loaded in a hook.
+  Use a top-level `load migrations from specs/migrations.aspc` if CI should
+  enforce them too.
+- **The same spec fits each package.** Globs in an imported spec are read from
+  the folder of the spec that imports it. So `packages/web/repo.aspc` can say
+  `use ../../specs/design-system.aspc as ds`, and `ds.tokens` then covers
+  `packages/web/src/ds/tokens/**`.
+- **Agent reads:** about 540 characters for the AGENTS.md version, about 650
+  for the aspc block, which lists the imported layers under their `ds.` names.
+  The migration rule isn't in it; the agent sees that only when it writes a
+  migration.
+
+## 9. Patterns for chaining
 
 Hooks run top to bottom, and each branch can do several things. These are
 the patterns used above.
@@ -535,6 +650,7 @@ the patterns used above.
 | New files only | `not exists(path)` in `pre_tool` | Gate creation without slowing edits. |
 | Load on demand | `on read:` with `inject layer.x` | Keep rarely needed rules out of every session. |
 | Shared specs | `load x from specs/y.aspc`, nested `repo.aspc` | Write a rule once for many packages. |
+| Import a whole spec | `use specs/y.aspc as y`, then `uses y.layer` | Reuse another team's layers under their own prefix. |
 | Self-tests | `fails:` / `passes:` under a rule | Catch a rule that stops matching. |
 | Layer chain | `uses` on each layer | Let dependencies flow one way only. |
 | Lock a boundary | `lock "export function *"` | Make API changes need a person's approval. |
