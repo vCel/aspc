@@ -98,6 +98,10 @@ const HOOK_FORMATS: [&str; 7] = ["claude", "codex", "zcode", "cline", "antigravi
 /// and older `aspc ... hook ...` commands, so someone's own `./lint.sh
 /// .aspc/hook.sh` is left alone.
 fn is_aspc_command(c: &str) -> bool {
+    // A chain or pipeline holds someone else's command too.
+    if c.contains([';', '&', '|', '\n', '`', '<', '>']) {
+        return false;
+    }
     let words: Vec<&str> = c.split_whitespace().collect();
     if words.first() == Some(&"aspc") {
         return words.contains(&"hook");
@@ -107,7 +111,8 @@ fn is_aspc_command(c: &str) -> bool {
         return false;
     }
     let script = words[1..n - 2].join(" ");
-    script.trim_end_matches(['\'', '"']).ends_with(".aspc/hook.sh")
+    (script == ".aspc/hook.sh" || script.starts_with("\"$(git rev-parse --show-toplevel)"))
+        && script.trim_end_matches(['\'', '"']).ends_with(".aspc/hook.sh")
         && HOOK_FORMATS.contains(&words[n - 2])
         && words[n - 1].bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
@@ -590,6 +595,9 @@ mod tests {
             ("./lint.sh .aspc/hook.sh", false),
             ("sh check.sh .aspc/hook.sh codex", false),
             ("sh .aspc/hook.sh codex pre_tool && ./deploy.sh", false),
+            ("sh ./lint.sh && sh .aspc/hook.sh codex pre_tool", false),
+            ("sh ./lint.sh .aspc/hook.sh codex pre_tool", false),
+            ("aspc hook --format codex; ./deploy.sh", false),
         ] {
             assert_eq!(is_aspc_command(cmd), ours, "{cmd}");
         }
