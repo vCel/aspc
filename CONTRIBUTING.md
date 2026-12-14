@@ -1,0 +1,43 @@
+# Contributing to aspc
+
+Thanks for helping. Bug reports, ideas and pull requests are all welcome.
+
+## Reporting a bug or asking for a feature
+
+Open an issue with the template that fits. For a bug, include:
+
+- the aspc version (`aspc --version`),
+- the smallest `repo.aspc` that shows the problem,
+- the command you ran, what you expected and what happened instead,
+- for hook problems, which coding tool you use (Claude Code, Codex, Z Code,
+  Cline, Antigravity or OpenCode).
+
+Security problems go through [SECURITY.md](SECURITY.md), not a public issue.
+
+## Building and testing
+
+aspc is a Rust program. You need a recent stable Rust and a C compiler (the
+tree-sitter grammars are compiled from C).
+
+```sh
+cargo build
+cargo test
+cargo clippy --all-targets
+```
+
+Please keep `cargo test` passing and `cargo clippy --all-targets` free of
+warnings.
+
+## Sending a change
+
+1. Fork the repo and make a branch for your change.
+2. Add or update tests for what you changed. Most modules keep their tests at
+   the bottom of the file.
+3. If you change the language or a command, update
+   [docs/LANGUAGE.md](docs/LANGUAGE.md), the `aspc explain` entry in
+   `src/explain.rs`, and [CHANGELOG.md](CHANGELOG.md).
+4. Open a pull request that says what changed and why. Small, focused pull
+   requests are easier to review.
+
+By sending a contribution, you agree that it is released under the project's
+[MIT License](LICENSE).

@@ -111,3 +111,14 @@ agent can't get around is `aspc diff` in CI with branch protection.
 - [docs/EXAMPLES.md](docs/EXAMPLES.md): worked examples, each compared with a plain AGENTS.md.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version.
 - [repo.aspc](repo.aspc): a larger example spec.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for how to build, test and send a change, and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for how we work together. To report
+a security problem privately, see [SECURITY.md](SECURITY.md).
+
+## License
+
+aspc is released under the [MIT License](LICENSE).

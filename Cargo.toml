@@ -2,6 +2,12 @@
 name = "aspc"
 version = "0.13.0"
 edition = "2021"
+description = "Agent Spec: architecture rules that coding agents can't drift from"
+license = "MIT"
+repository = "https://github.com/vCel/aspc"
+readme = "README.md"
+keywords = ["ai", "agents", "linter", "architecture", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
