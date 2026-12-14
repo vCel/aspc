@@ -104,6 +104,46 @@ Layer rules, limits, permissions and `deny`/`ask` hooks are enforced.
 The local pre-commit hook can be skipped with `--no-verify`, so the gate an
 agent can't get around is `aspc diff` in CI with branch protection.
 
+## Numbers
+
+Measured on aspc 0.13.0, a release build, on a 4-core 2.1 GHz Intel Xeon
+cloud machine running Linux. The scripts are in [bench/](bench/), so you can
+rerun them on your own machine.
+
+**Speed.** A generated TypeScript repo checked against the spec from
+[example 1](docs/EXAMPLES.md#1-a-layered-app) (three layers, `uses`, an
+import allowlist, `!ast` rules and function limits), with a rule break in one
+features file in 30. Each time is the median of several runs, including
+process start.
+
+| Repo | `aspc check` (whole repo) | Hook before a tool call | Hook after an edit |
+|---|---|---|---|
+| 300 files, 12k lines | 31 ms | 3.5 ms | 4.6 ms |
+| 3,000 files, 123k lines | 222 ms | 4.5 ms | 8.1 ms |
+| 10,000 files, 410k lines | 683 ms | 7.5 ms | 15.6 ms |
+
+The hooks run on every tool call and edit, so they stay in single-digit
+milliseconds for most repos. Starting the program takes about 2 ms.
+
+**Size of what the agent always reads.** The rules from
+[docs/EXAMPLES.md](docs/EXAMPLES.md) written as a plain AGENTS.md, against the
+block `aspc init` writes into AGENTS.md:
+
+| Example | Plain AGENTS.md | aspc block |
+|---|---|---|
+| 1. A layered app | 636 characters, 109 words | 640 characters, 96 words |
+| 7. A desktop app | 1,489 characters, 242 words | 1,301 characters, 174 words |
+
+So the always-loaded rules are about the same size for a small spec and
+around 13% smaller for a larger one. These are character and word counts;
+no tokenizer was run, and token counts vary by model. The bigger saving is what
+the agent doesn't read up front: notes like example 7's FFI guide are added
+only when the agent opens a matching file, and rules are enforced by the
+hooks instead of repeated in prose.
+
+**Binary.** The release build of `aspc` is 10.6 MB, or 9.2 MB stripped, with
+the tree-sitter grammars for TypeScript, JavaScript, Python and Rust built in.
+
 ## Docs
 
 - [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): set up aspc for your agents.

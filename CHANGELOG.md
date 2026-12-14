@@ -46,6 +46,9 @@ only Claude Code.
 - `CLAUDE.md` gets the `@AGENTS.md` line only when Claude Code is a target.
 
 ## Docs
+- README: a Numbers section with measured check and hook times, the size of
+  the AGENTS.md block against plain AGENTS.md rules, and the binary size.
+  `bench/speed.py` and `bench/sizes.py` rerun the measurements.
 - docs/GETTING_STARTED.md: install, a first spec, `aspc init` for each tool,
   turning hooks on in each tool, what runs automatically, and the CI gate.
 
