@@ -102,6 +102,12 @@ fn is_aspc_command(c: &str) -> bool {
     if c.contains([';', '&', '|', '\n', '`', '<', '>']) {
         return false;
     }
+    // `$(...)`, `$VAR` or a subshell runs or reads something else before
+    // aspc does; only the root lookup `launcher` writes itself is allowed.
+    let rest = c.replacen("\"$(git rev-parse --show-toplevel)", "\"", 1);
+    if expands(&rest) {
+        return false;
+    }
     let words: Vec<&str> = c.split_whitespace().collect();
     if words.first() == Some(&"aspc") {
         return words.contains(&"hook");
@@ -115,6 +121,21 @@ fn is_aspc_command(c: &str) -> bool {
         && script.trim_end_matches(['\'', '"']).ends_with(".aspc/hook.sh")
         && HOOK_FORMATS.contains(&words[n - 2])
         && words[n - 1].bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// True if the shell would expand `$` or open a subshell outside single quotes.
+fn expands(c: &str) -> bool {
+    let (mut single, mut double) = (false, false);
+    for ch in c.chars() {
+        match ch {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if !single => return true,
+            '(' | ')' if !single && !double => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_aspc_group(entry: &Value) -> bool {
@@ -516,6 +537,11 @@ mod tests {
             ("sh ./lint.sh && sh .aspc/hook.sh codex pre_tool", false),
             ("sh ./lint.sh .aspc/hook.sh codex pre_tool", false),
             ("aspc hook --format codex; ./deploy.sh", false),
+            ("aspc hook --format \"$(./get-format.sh)\"", false),
+            ("aspc hook --format $FMT", false),
+            ("sh .aspc/hook.sh \"$(./fmt.sh)\" pre_tool", false),
+            ("sh \"$(git rev-parse --show-toplevel)\"/'$x/.aspc/hook.sh' codex pre_tool", true),
+            ("sh \"$(git rev-parse --show-toplevel)\"/\"$(./x)\"/.aspc/hook.sh codex pre_tool", false),
         ] {
             assert_eq!(is_aspc_command(cmd), ours, "{cmd}");
         }
