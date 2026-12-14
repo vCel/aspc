@@ -51,16 +51,23 @@ pub fn codex_rules_text(mark: &str, rules: &[(String, &str)]) -> String {
         "# {mark}\n# aspc's ask and deny rules for shell commands, so Codex asks the user itself.\n"
     );
     for (rule, decision) in rules {
-        let Some(words) = codex_pattern(rule) else { continue };
-        let pattern: Vec<String> = words.iter().map(|w| starlark(w)).collect();
-        out.push_str(&format!(
-            "\nprefix_rule(\n    pattern = [{}],\n    decision = \"{}\",\n    justification = {},\n)\n",
-            pattern.join(", "),
-            if *decision == "deny" { "forbidden" } else { "prompt" },
-            starlark(&format!("aspc: {rule}")),
-        ));
+        if let Some(block) = codex_block(rule, decision) {
+            out.push_str(&block);
+        }
     }
     out
+}
+
+/// One `prefix_rule`, or None when the rule doesn't convert.
+fn codex_block(rule: &str, decision: &str) -> Option<String> {
+    let words = codex_pattern(rule)?;
+    let pattern: Vec<String> = words.iter().map(|w| starlark(w)).collect();
+    Some(format!(
+        "\nprefix_rule(\n    pattern = [{}],\n    decision = \"{}\",\n    justification = {},\n)\n",
+        pattern.join(", "),
+        if decision == "deny" { "forbidden" } else { "prompt" },
+        starlark(&format!("aspc: {rule}")),
+    ))
 }
 
 /// `Bash(npm install:*)` → `("shell", "npm install *")`, `Edit(**/*.aspc)` →
@@ -95,9 +102,39 @@ pub fn opencode_entry(rule: &str) -> Option<(&'static str, String)> {
     }
 }
 
-fn opencode_value(rule: &str, decision: &str) -> Option<Value> {
-    let (action, resource) = opencode_entry(rule)?;
-    Some(json!({ "action": action, "resource": resource, "effect": decision }))
+/// The OpenCode entries for one rule. A `prefix *` shell pattern may need
+/// the space before `*`, so the bare command gets its own entry too.
+fn opencode_values(rule: &str, decision: &str) -> Vec<Value> {
+    let Some((action, resource)) = opencode_entry(rule) else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(bare) = resource.strip_suffix(" *").filter(|_| action == "shell") {
+        out.push(json!({ "action": action, "resource": bare, "effect": decision }));
+    }
+    out.push(json!({ "action": action, "resource": resource, "effect": decision }));
+    out
+}
+
+/// OpenCode's whole-value wildcard: `*` is any run of characters, `?` one.
+fn glob_match(pat: &str, s: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < t.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(st) = star {
+            i = st + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
 }
 
 /// Merges aspc's entries into an OpenCode config: drops the ones aspc wrote
@@ -209,13 +246,13 @@ pub fn write_native(
             .filter_map(|e| e.get("action").and_then(Value::as_str).map(str::to_string))
             .collect();
         let native_ask = |r: &str| {
-            opencode_entry(r).is_some_and(|(action, _)| !user_denies.iter().any(|a| a == action || a == "*"))
+            opencode_entry(r).is_some_and(|(action, _)| !user_denies.iter().any(|a| glob_match(a, action)))
         };
         let new: Vec<Value> = if opencode {
             pairs
                 .iter()
                 .filter(|(r, d)| *d == "deny" || native_ask(r))
-                .filter_map(|(r, d)| opencode_value(r, d))
+                .flat_map(|(r, d)| opencode_values(r, d))
                 .collect()
         } else {
             Vec::new()
@@ -271,49 +308,48 @@ pub fn write_native(
     Ok(written)
 }
 
-/// Will this tool prompt for this ask rule itself? Only when init copied it
-/// into the tool's settings (the record says so) and the settings still hold
-/// it now: someone may have edited or removed them since.
+/// Will this tool prompt for this ask rule itself, because init copied it
+/// into the tool's own settings? `tool` is "codex" or "opencode".
+/// The record alone isn't enough: the tool's settings must still hold the
+/// ask, with nothing of the user's after it that could win.
 pub fn covers(root: &Path, tool: &str, rule: &str) -> bool {
-    let recorded = read_record(root)
-        .get(tool)
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(rule)));
-    recorded
-        && match tool {
-            "codex" => codex_still_asks(root, rule),
-            "opencode" => opencode_still_asks(root, rule),
-            _ => false,
-        }
-}
-
-fn codex_still_asks(root: &Path, rule: &str) -> bool {
-    let Some(words) = codex_pattern(rule) else { return false };
-    let pattern: Vec<String> = words.iter().map(|w| starlark(w)).collect();
-    let block = format!(
-        "pattern = [{}],\n    decision = \"prompt\",\n    justification = {},\n",
-        pattern.join(", "),
-        starlark(&format!("aspc: {rule}"))
-    );
-    fs::read_to_string(root.join(CODEX_RULES)).is_ok_and(|t| t.contains(&block))
-}
-
-/// The ask entry is still there, and nothing after it could let the call
-/// through (OpenCode goes by the last entry that matches).
-fn opencode_still_asks(root: &Path, rule: &str) -> bool {
-    let Some(want) = opencode_value(rule, "ask") else { return false };
-    let rel = if root.join("opencode.jsonc").exists() { "opencode.jsonc" } else { "opencode.json" };
-    let Some(cfg) = fs::read_to_string(root.join(rel)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    else {
+    let rec = read_record(root);
+    let recorded = rec.get(tool).and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(rule)));
+    if !recorded {
         return false;
-    };
-    let Some(list) = cfg.get("permissions").and_then(Value::as_array) else { return false };
-    let Some(at) = list.iter().rposition(|e| *e == want) else { return false };
-    list[at + 1..].iter().all(|e| {
-        let action = e.get("action").and_then(Value::as_str).unwrap_or("*");
-        let effect = e.get("effect").and_then(Value::as_str).unwrap_or("");
-        (action != want["action"] && action != "*") || effect == "ask" || effect == "deny"
-    })
+    }
+    match tool {
+        "codex" => codex_block(rule, "ask").is_some_and(|b| {
+            fs::read_to_string(root.join(CODEX_RULES)).is_ok_and(|t| t.contains(&b))
+        }),
+        "opencode" => {
+            let rel = if root.join("opencode.jsonc").exists() { "opencode.jsonc" } else { "opencode.json" };
+            let Some(list) = fs::read_to_string(root.join(rel))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("permissions").and_then(Value::as_array).cloned())
+            else {
+                return false;
+            };
+            let ours = record_list(&rec, "opencode_entries");
+            let wanted = opencode_values(rule, "ask");
+            !wanted.is_empty()
+                && wanted.iter().all(|w| {
+                    list.iter()
+                        .rposition(|e| e == w)
+                        .is_some_and(|i| list[i + 1..].iter().all(|e| ours.contains(e) || cannot_allow(e, w)))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// An entry after aspc's ask that can't let the call through: it's for
+/// another action, or it asks or denies too.
+fn cannot_allow(e: &Value, want: &Value) -> bool {
+    let action = e.get("action").and_then(Value::as_str).unwrap_or("*");
+    let effect = e.get("effect").and_then(Value::as_str).unwrap_or("");
+    !glob_match(action, want["action"].as_str().unwrap_or("")) || effect == "ask" || effect == "deny"
 }
 
 #[cfg(test)]
@@ -374,6 +410,44 @@ mod tests {
             assert_eq!(fs::read_to_string(dir.join("opencode.json")).unwrap(), "{\"theirs\": 1}");
             assert!(!covers(&dir, "codex", "Bash") && !covers(&dir, "opencode", "Bash"));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_cover_needs_the_settings_to_still_ask() {
+        let dir = std::env::temp_dir().join(format!("aspc-native-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asks = vec!["Bash(npm install:*)".to_string()];
+        write_native(&dir, "MARK", &asks, &[], true, true).unwrap();
+        assert!(covers(&dir, "codex", &asks[0]) && covers(&dir, "opencode", &asks[0]));
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+        // The bare command gets an entry of its own.
+        assert!(cfg["permissions"].as_array().unwrap().iter().any(|e| e["resource"] == "npm install"));
+        // A user's allow after aspc's ask, or a removed rules file, ends the cover.
+        let mut list = cfg["permissions"].as_array().unwrap().clone();
+        list.push(json!({ "action": "shell", "resource": "*", "effect": "allow" }));
+        fs::write(dir.join("opencode.json"), json!({ "permissions": list }).to_string()).unwrap();
+        fs::remove_file(dir.join(CODEX_RULES)).unwrap();
+        assert!(!covers(&dir, "codex", &asks[0]) && !covers(&dir, "opencode", &asks[0]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wildcard_user_denies_and_unreadable_settings() {
+        assert!(glob_match("sh*", "shell") && glob_match("*", "edit") && glob_match("s?ell", "shell"));
+        assert!(!glob_match("sh", "shell") && !glob_match("e*t", "edits"));
+        let dir = std::env::temp_dir().join(format!("aspc-native-glob-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("opencode.json"), json!({ "permissions": [{ "action": "sh*", "resource": "*", "effect": "deny" }] }).to_string()).unwrap();
+        write_native(&dir, "MARK", &["Bash".to_string()], &["Bash(rm:*)".to_string()], false, true).unwrap();
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+        assert!(!cfg["permissions"].as_array().unwrap().iter().any(|e| e["effect"] == "ask"));
+        // When the file later can't be used, what aspc wrote stays recorded.
+        fs::write(dir.join("opencode.json"), "// comment\n{}").unwrap();
+        write_native(&dir, "MARK", &[], &[], false, true).unwrap();
+        assert_eq!(record_list(&read_record(&dir), "opencode_entries").len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -460,7 +534,7 @@ mod tests {
         // Running init again replaces aspc's entries instead of adding more.
         write_native(&dir, "MARK", &asks, &denies, true, true).unwrap();
         let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
-        assert_eq!(cfg["permissions"].as_array().unwrap().len(), 3);
+        assert_eq!(cfg["permissions"].as_array().unwrap().len(), 5);
         assert_eq!(cfg["permissions"][0]["effect"], "allow");
         let rules = fs::read_to_string(dir.join(CODEX_RULES)).unwrap();
         assert!(rules.contains("forbidden") && rules.contains("prompt"));

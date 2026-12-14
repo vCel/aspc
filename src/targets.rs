@@ -98,8 +98,9 @@ const HOOK_FORMATS: [&str; 7] = ["claude", "codex", "zcode", "cline", "antigravi
 /// and older `aspc ... hook ...` commands, so someone's own `./lint.sh
 /// .aspc/hook.sh` is left alone.
 fn is_aspc_command(c: &str) -> bool {
-    // A chain or pipeline holds someone else's command too.
-    if c.contains([';', '&', '|', '\n', '`', '<', '>']) {
+    // A chain or pipeline holds someone else's command too; quoted
+    // characters (a folder named `R&D`) are literal.
+    if unquoted_has(c, &[';', '&', '|', '\n', '`', '<', '>']) {
         return false;
     }
     // `$(...)`, `$VAR` or a subshell runs or reads something else before
@@ -121,6 +122,26 @@ fn is_aspc_command(c: &str) -> bool {
         && script.trim_end_matches(['\'', '"']).ends_with(".aspc/hook.sh")
         && HOOK_FORMATS.contains(&words[n - 2])
         && words[n - 1].bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// True if any of `ops` appears outside quotes (a backtick still counts
+/// inside double quotes, where the shell runs it).
+fn unquoted_has(c: &str, ops: &[char]) -> bool {
+    let (mut single, mut double) = (false, false);
+    let mut chars = c.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if !single => {
+                chars.next();
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '`' if !single && ops.contains(&'`') => return true,
+            _ if !single && !double && ops.contains(&ch) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// True if the shell would expand `$` or open a subshell outside single quotes.
@@ -628,6 +649,9 @@ mod tests {
             ("aspc hook --format \"$(./get-format.sh)\"", false),
             ("aspc hook --format $FMT", false),
             ("aspc hook --format \\'$(./get-format.sh)\\'", false),
+            ("sh \"$(git rev-parse --show-toplevel)\"/'R&D/.aspc/hook.sh' codex pre_tool", true),
+            ("sh \"$(git rev-parse --show-toplevel)\"/'a;b|c/.aspc/hook.sh' codex pre_tool", true),
+            ("sh .aspc/hook.sh codex pre_tool '&&' ./deploy.sh", false),
             ("aspc hook --format \\\"$(./get-format.sh)\\\"", false),
             ("sh \"$(git rev-parse --show-toplevel)\"/'it'\\''s/.aspc/hook.sh' codex pre_tool", true),
             ("sh .aspc/hook.sh \"$(./fmt.sh)\" pre_tool", false),
