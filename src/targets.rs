@@ -126,8 +126,14 @@ fn is_aspc_command(c: &str) -> bool {
 /// True if the shell would expand `$` or open a subshell outside single quotes.
 fn expands(c: &str) -> bool {
     let (mut single, mut double) = (false, false);
-    for ch in c.chars() {
+    let mut chars = c.chars();
+    while let Some(ch) = chars.next() {
         match ch {
+            // Outside single quotes a backslash makes the next character
+            // literal, so `\'` is not a quote.
+            '\\' if !single => {
+                chars.next();
+            }
             '\'' if !double => single = !single,
             '"' if !single => double = !double,
             '$' if !single => return true,
@@ -539,6 +545,9 @@ mod tests {
             ("aspc hook --format codex; ./deploy.sh", false),
             ("aspc hook --format \"$(./get-format.sh)\"", false),
             ("aspc hook --format $FMT", false),
+            ("aspc hook --format \\'$(./get-format.sh)\\'", false),
+            ("aspc hook --format \\\"$(./get-format.sh)\\\"", false),
+            ("sh \"$(git rev-parse --show-toplevel)\"/'it'\\''s/.aspc/hook.sh' codex pre_tool", true),
             ("sh .aspc/hook.sh \"$(./fmt.sh)\" pre_tool", false),
             ("sh \"$(git rev-parse --show-toplevel)\"/'$x/.aspc/hook.sh' codex pre_tool", true),
             ("sh \"$(git rev-parse --show-toplevel)\"/\"$(./x)\"/.aspc/hook.sh codex pre_tool", false),
