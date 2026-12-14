@@ -4,7 +4,7 @@ block `aspc init` writes, for examples 1 and 7 of docs/EXAMPLES.md.
     python3 bench/sizes.py target/release/aspc docs/EXAMPLES.md
 """
 import shutil, re, subprocess, sys, tempfile, os, pathlib
-B = sys.argv[1]; doc = open(sys.argv[2]).read()
+B = os.path.abspath(sys.argv[1]); doc = open(sys.argv[2]).read()
 def blocks(section):
     s = re.split(r"\n## \d+\. ", doc.split(f"## {section}",1)[1], maxsplit=1)[0]
     md = re.search(r"```md\n(.*?)```", s, re.S).group(1)

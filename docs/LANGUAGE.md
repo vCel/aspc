@@ -445,10 +445,13 @@ exactly the same action again. Don't run that command yourself.
 
 The user runs `aspc approve 75d00466` anywhere in the project, and the agent's
 next try of that exact action goes through, once, within 15 minutes. The code
-is tied to the tool, the command and the files, so it can't approve anything
-else. Agents can't approve themselves through their tools: `aspc approve` and
-`.aspc/approvals` are refused in their commands, and `.aspc/` can't be edited.
-An agent with full shell access could still get around this file, so the
+is tied to the tool, the command, the files, the text the edit writes or
+replaces in each, and the task, so an edit with other content needs its own
+approval. Agents can't approve themselves through their tools: commands that
+run `aspc ... approve` (with any spacing or options) and `.aspc/approvals` are
+refused, and `.aspc/` can't be edited. A command that builds those words at
+run time can still hide them, and an agent with full shell access could get
+around this file, so the
 tools' own prompts are the stronger check, and `aspc diff` in CI is the
 backstop. Approvals are
 kept in `.aspc/approvals`, which `init` keeps out of git.

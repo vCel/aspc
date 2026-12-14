@@ -39,43 +39,66 @@ pub fn normalize_tool(name: &str) -> String {
 }
 
 /// What a Codex `apply_patch` changes: every file it adds, updates, deletes or
-/// moves to, the added lines and the removed lines.
+/// moves to, with the lines it adds to and removes from that file.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Patch {
-    pub paths: Vec<String>,
+    /// One entry per file, in the order the patch names them.
+    pub files: Vec<PatchFile>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub struct PatchFile {
+    pub path: String,
     pub added: String,
     pub removed: String,
 }
 
 /// Reads the `*** Begin Patch` format Codex sends in `tool_input.command`.
-/// Returns `None` when the text has no file headers.
+/// Returns `None` when the text has no file headers. Each file keeps its own
+/// added and removed lines, so a rule about one file sees only that file's
+/// text whatever order the patch lists them in.
 pub fn parse_apply_patch(text: &str) -> Option<Patch> {
-    let mut p = Patch::default();
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut added: Vec<Vec<&str>> = Vec::new();
+    let mut removed: Vec<Vec<&str>> = Vec::new();
+    let mut cur: Option<usize> = None;
     for line in text.lines() {
         let header = ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"]
             .iter()
             .find_map(|h| line.strip_prefix(h));
         if let Some(path) = header {
             let path = path.trim().to_string();
-            if !path.is_empty() && !p.paths.contains(&path) {
-                p.paths.push(path);
+            if path.is_empty() {
+                continue;
             }
+            cur = Some(match paths.iter().position(|p| *p == path) {
+                Some(i) => i,
+                None => {
+                    paths.push(path);
+                    added.push(Vec::new());
+                    removed.push(Vec::new());
+                    paths.len() - 1
+                }
+            });
         } else if line.starts_with("***") || line.starts_with("@@") {
             continue;
-        } else if let Some(l) = line.strip_prefix('+') {
-            added.push(l);
-        } else if let Some(l) = line.strip_prefix('-') {
-            removed.push(l);
+        } else if let Some(i) = cur {
+            if let Some(l) = line.strip_prefix('+') {
+                added[i].push(l);
+            } else if let Some(l) = line.strip_prefix('-') {
+                removed[i].push(l);
+            }
         }
     }
-    if p.paths.is_empty() {
+    if paths.is_empty() {
         return None;
     }
-    p.added = added.join("\n");
-    p.removed = removed.join("\n");
-    Some(p)
+    let files = paths
+        .into_iter()
+        .zip(added.iter().zip(removed.iter()))
+        .map(|(path, (a, r))| PatchFile { path, added: a.join("\n"), removed: r.join("\n") })
+        .collect();
+    Some(Patch { files })
 }
 
 /// Splits Cline's `replace_in_file` diff (SEARCH / REPLACE blocks) into the
@@ -144,21 +167,34 @@ pub fn cline_completion(root: &std::path::Path, ev: &mut HookEvent) {
     if ev.client != Client::Cline || ev.client_event.as_deref() != Some("PreToolUse") {
         return;
     }
-    let marker = root.join(".aspc").join(".cline-stop");
-    let task = ev.task_id.clone().unwrap_or_default();
+    let marker = cline_marker(root, ev);
     if ev.tool.as_deref() == Some("attempt_completion") {
         ev.event = "turn_end".into();
-        ev.stop_hook_active = std::fs::read_to_string(&marker).is_ok_and(|t| t.trim() == task);
+        ev.stop_hook_active = marker.exists();
     } else if marker.exists() {
         let _ = std::fs::remove_file(&marker);
     }
 }
 
-/// Remembers that Cline was sent back from finishing, or forgets it.
+/// One marker per Cline task, so two tasks in the same project don't clear
+/// or inherit each other's "already sent back once".
+fn cline_marker(root: &std::path::Path, ev: &HookEvent) -> std::path::PathBuf {
+    let task = ev.task_id.as_deref().unwrap_or("");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in task.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    root.join(".aspc").join(".cline-stop").join(format!("{h:016x}"))
+}
+
+/// Remembers that Cline was sent back from finishing this task, or forgets it.
 pub fn cline_mark_stop(root: &std::path::Path, ev: &HookEvent, blocked: bool) {
-    let marker = root.join(".aspc").join(".cline-stop");
+    let marker = cline_marker(root, ev);
     if blocked && !ev.stop_hook_active {
-        let _ = std::fs::create_dir_all(root.join(".aspc"));
+        if let Some(dir) = marker.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let _ = std::fs::write(&marker, ev.task_id.clone().unwrap_or_default());
     } else {
         let _ = std::fs::remove_file(&marker);
@@ -323,9 +359,11 @@ mod tests {
     fn apply_patch_lists_every_file() {
         let patch = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** Add File: repo.aspc\n+layer x **:\n*** Delete File: b.ts\n*** End Patch";
         let p = parse_apply_patch(patch).unwrap();
-        assert_eq!(p.paths, vec!["src/a.ts", "repo.aspc", "b.ts"]);
-        assert_eq!(p.added, "new\nlayer x **:");
-        assert_eq!(p.removed, "old");
+        let paths: Vec<_> = p.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/a.ts", "repo.aspc", "b.ts"]);
+        assert_eq!((p.files[0].added.as_str(), p.files[0].removed.as_str()), ("new", "old"));
+        assert_eq!((p.files[1].added.as_str(), p.files[1].removed.as_str()), ("layer x **:", ""));
+        assert_eq!(p.files[2].added, "");
         assert!(parse_apply_patch("ls -la").is_none());
     }
 

@@ -5,26 +5,39 @@
 //! the built-in guard refuses `aspc approve` and edits under `.aspc/`.
 
 use crate::hook::HookEvent;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long an approval waits for the agent's retry.
 pub const VALID_SECS: u64 = 15 * 60;
 
-/// The code for one action: the tool, its command and every path it touches.
+/// The code for one action: the tool, its command, every path it touches,
+/// the text it writes or replaces in each, and the task it belongs to. A
+/// retry of the very same action gets the same code; an edit with other
+/// content, or the same edit from another task, needs its own approval.
 pub fn code_for(ev: &HookEvent) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |s: &str| {
-        for b in s.bytes().chain(std::iter::once(0u8)) {
+    let mut feed = |s: Option<&str>| {
+        // A tag byte keeps "no value" apart from "empty value".
+        let tag = if s.is_some() { 1u8 } else { 2u8 };
+        for b in std::iter::once(tag).chain(s.unwrap_or("").bytes()).chain(std::iter::once(0u8)) {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
     };
-    feed(ev.tool.as_deref().unwrap_or(""));
-    feed(ev.cmd.as_deref().unwrap_or(""));
-    feed(ev.path.as_deref().unwrap_or(""));
-    for p in &ev.extra_paths {
-        feed(p);
+    feed(ev.tool.as_deref());
+    feed(ev.cmd.as_deref());
+    feed(ev.path.as_deref());
+    feed(ev.file.as_deref());
+    feed(ev.replaced.as_deref());
+    feed(ev.task_id.as_deref());
+    for (i, p) in ev.extra_paths.iter().enumerate() {
+        feed(Some(p));
+        let (file, replaced) = ev.extra_edits.get(i).cloned().unwrap_or((None, None));
+        feed(file.as_deref());
+        feed(replaced.as_deref());
     }
     format!("{:08x}", (h ^ (h >> 32)) as u32)
 }
@@ -41,13 +54,34 @@ fn valid_code(code: &str) -> bool {
     code.len() == 8 && code.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Opens the approvals file and holds an exclusive lock on it, so two hook
+/// calls (or a hook and `aspc approve`) never read and rewrite it at once.
+/// The lock is released when the file is dropped.
+fn open_locked(root: &Path, create: bool) -> std::io::Result<File> {
+    let f = OpenOptions::new().read(true).write(true).create(create).truncate(false).open(file(root))?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// Replaces the whole content of the locked file.
+fn rewrite(f: &mut File, text: &str) -> std::io::Result<()> {
+    f.set_len(0)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
 /// Uses up a fresh approval for `code`, if there is one. Expired entries are
-/// dropped on the way.
+/// dropped on the way. Returns true only once the approval is spent: if the
+/// file can't be locked or rewritten, nothing is allowed.
 pub fn take(root: &Path, code: &str) -> bool {
-    let path = file(root);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(mut f) = open_locked(root, false) else {
         return false;
     };
+    let mut text = String::new();
+    if f.read_to_string(&mut text).is_err() {
+        return false;
+    }
     let t = now();
     let mut found = false;
     let mut keep = Vec::new();
@@ -66,8 +100,10 @@ pub fn take(root: &Path, code: &str) -> bool {
         keep.push(line.to_string());
     }
     let rest = if keep.is_empty() { String::new() } else { keep.join("\n") + "\n" };
-    let _ = std::fs::write(&path, rest);
-    found
+    if rest == text {
+        return found;
+    }
+    rewrite(&mut f, &rest).is_ok() && found
 }
 
 /// Records the user's approval of `code` (from `aspc approve`).
@@ -78,9 +114,15 @@ pub fn add(root: &Path, code: &str) -> Result<(), String> {
     }
     let dir = root.join(".aspc");
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-    let mut text = std::fs::read_to_string(file(root)).unwrap_or_default();
+    let path = file(root);
+    let mut f = open_locked(root, true).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
     text.push_str(&format!("{code} {}\n", now()));
-    std::fs::write(file(root), text).map_err(|e| format!("can't write {}: {e}", file(root).display()))
+    rewrite(&mut f, &text).map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
 /// The project root for `aspc approve` run anywhere inside it: the nearest
@@ -115,6 +157,43 @@ mod tests {
         assert!(take(&d, &code));
         assert!(!take(&d, &code));
         assert!(add(&d, "nope").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn approval_covers_the_reviewed_content_only() {
+        let edit = |new: &str| HookEvent {
+            tool: Some("Edit".into()),
+            path: Some("src/a.ts".into()),
+            file: Some(new.into()),
+            replaced: Some("old".into()),
+            task_id: Some("t1".into()),
+            ..Default::default()
+        };
+        assert_eq!(code_for(&edit("new")), code_for(&edit("new")));
+        assert_ne!(code_for(&edit("new")), code_for(&edit("other")));
+        let other_task = HookEvent { task_id: Some("t2".into()), ..edit("new") };
+        assert_ne!(code_for(&edit("new")), code_for(&other_task));
+        let patch = |b: &str| HookEvent {
+            extra_paths: vec!["src/b.ts".into()],
+            extra_edits: vec![(Some(b.into()), Some(String::new()))],
+            ..edit("new")
+        };
+        assert_ne!(code_for(&patch("x")), code_for(&patch("y")));
+    }
+
+    #[test]
+    fn concurrent_takes_spend_one_approval_once() {
+        let d = std::env::temp_dir().join(format!("aspc-approve-race-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for _ in 0..20 {
+            add(&d, "0123abcd").unwrap();
+            let wins: usize = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..8).map(|_| s.spawn(|| take(&d, "0123abcd") as usize)).collect();
+                hs.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!(wins, 1);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

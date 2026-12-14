@@ -122,10 +122,21 @@ pub fn strip_scope<'a>(path: &'a str, scope: &str) -> Option<&'a str> {
 }
 
 /// True for paths an agent must not edit without the architect's approval.
+/// Settings folders count at any depth, because `aspc init` can set up a
+/// project below the repository root (`sub/.codex/hooks.json`).
 pub fn is_protected(rel: &str) -> bool {
     let rel = rel.trim_start_matches("./");
-    rel.ends_with(".aspc")
-        || rel == ".aspc"
+    if rel.ends_with(".aspc") {
+        return true;
+    }
+    std::iter::once(rel)
+        .chain(rel.match_indices('/').map(|(i, _)| &rel[i + 1..]))
+        .any(protected_from_here)
+}
+
+/// The protected names, matched from the start of `rel`.
+fn protected_from_here(rel: &str) -> bool {
+    rel == ".aspc"
         || rel.starts_with(".aspc/")
         || rel == ".claude"
         || rel.starts_with(".claude/")
@@ -184,5 +195,12 @@ mod tests {
         assert!(is_protected(".claude/settings.json"));
         assert!(is_protected(".git/hooks/pre-commit"));
         assert!(!is_protected("src/main.rs"));
+        // a project set up below the repository root
+        assert!(is_protected("sub/.codex/hooks.json"));
+        assert!(is_protected("apps/web/opencode.json"));
+        assert!(is_protected("apps/web/.clinerules/hooks/PreToolUse"));
+        assert!(is_protected("sub/.claude/settings.json"));
+        assert!(!is_protected("src/codex/hooks.json"));
+        assert!(!is_protected("src/my-opencode.json"));
     }
 }
