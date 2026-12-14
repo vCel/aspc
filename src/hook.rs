@@ -2381,6 +2381,37 @@ mod tests {
     }
 
     #[test]
+    fn command_guard_distinguishes_invocations_from_mentions() {
+        if architect_mode() {
+            return;
+        }
+        let (r, d) = root();
+        let s = spec("");
+        for (command, decision, reason) in [
+            ("env -- aspc approve", "deny", "only the user approves"),
+            ("printf '%s\\n' 'aspc approve'", "ask", "command may run `aspc approve`"),
+            ("command aspc init", "ask", "`aspc init` rewrites hook and permission settings"),
+            ("printf '%s\\n' 'aspc init'", "ask", "command may run `aspc init`"),
+            ("aspc --color=never baseline", "ask", "`aspc baseline` accepts every current rule break"),
+            ("printf '%s\\n' 'aspc --color never baseline'", "ask", "command may run `aspc baseline`"),
+            ("aspc baseline --prune; aspc check", "allow", ""),
+            ("aspc --root baseline check", "allow", ""),
+            ("my-aspc approve", "allow", ""),
+        ] {
+            let payload = claude("PreToolUse", "Bash", json!({"command": command}));
+            let ev = HookEvent::from_json(&payload, "pre_tool", &r).unwrap();
+            let verdict = eval_hook(&s, &ev, &r);
+            assert_eq!(verdict.decision, decision, "{command}: {:?}", verdict.reasons);
+            if reason.is_empty() {
+                assert!(verdict.reasons.is_empty(), "{command}: {:?}", verdict.reasons);
+            } else {
+                assert!(verdict.reasons.iter().any(|r| r.starts_with(reason)), "{command}: {:?}", verdict.reasons);
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn exec_run_reports_failures() {
         let (r, d) = root();
         let s = spec("cmds:\n  bad: \"echo boom; exit 3\"\non write:\n  run bad\n");
