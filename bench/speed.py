@@ -8,7 +8,7 @@ rule break. Each time is the median of several runs, process start included.
 import shutil, os, subprocess, sys, time, statistics, json, tempfile, random
 # A bare name like `aspc` is looked up on PATH; anything with a slash is a path.
 B = sys.argv[1] if os.sep not in sys.argv[1] and "/" not in sys.argv[1] else None
-B = (shutil.which(B) or sys.exit(f"{B} not found on PATH")) if B else os.path.abspath(sys.argv[1]); spec = open(sys.argv[2]).read(); N = int(sys.argv[3])
+B = os.path.abspath(shutil.which(B) or sys.exit(f"{B} not found on PATH")) if B else os.path.abspath(sys.argv[1]); spec = open(sys.argv[2]).read(); N = int(sys.argv[3])
 d = tempfile.mkdtemp(); subprocess.run(["git","init","-q"],cwd=d)
 open(os.path.join(d,"repo.aspc"),"w").write(spec)
 random.seed(1)
