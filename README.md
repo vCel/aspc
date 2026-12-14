@@ -95,5 +95,6 @@ agent can't get around is `aspc diff` in CI with branch protection.
 ## Docs
 
 - [docs/LANGUAGE.md](docs/LANGUAGE.md): the full language reference.
+- [docs/EXAMPLES.md](docs/EXAMPLES.md): worked examples, each compared with a plain AGENTS.md.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version.
 - [repo.aspc](repo.aspc): a larger example spec.
