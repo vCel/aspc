@@ -10,6 +10,9 @@
   settings. Default `on`.
 
 ## Changed
+- The ask before `aspc baseline` reads the command's words, so global options
+  (`aspc --spec x baseline`, `aspc --color always baseline`) or a `--prune`
+  elsewhere on the line no longer get past it.
 - Rust edition 2024 (was 2021). Building aspc now needs Rust 1.90 or
   newer, set as `rust-version` in `Cargo.toml`.
 - Before handing an ask to Codex's or OpenCode's own prompt, aspc checks that

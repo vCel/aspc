@@ -523,7 +523,7 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
                 verdict.ask("`aspc init` rewrites hook and permission settings; a human decides that");
             } else if let Some(hit) = WATCH.iter().find(|w| cmd.contains(*w)) {
                 verdict.ask(format!("command touches aspc's own guard rails (`{hit}`)"));
-            } else if cmd.contains("aspc baseline") && !cmd.contains("--prune") {
+            } else if aspc_runs(cmd, "baseline").iter().any(|args| !args.iter().any(|a| a == "--prune")) {
                 // Recording a baseline accepts every current rule break.
                 verdict.ask("`aspc baseline` accepts every current rule break; a human decides that");
             }
@@ -542,17 +542,26 @@ fn runs_aspc_approve(cmd: &str) -> bool {
 /// Does this shell command run `aspc ... <sub>`? Same reading as
 /// `runs_aspc_approve`.
 fn runs_aspc(cmd: &str, sub: &str) -> bool {
-    simple_commands(cmd).iter().any(|words| {
-        words
-            .iter()
-            .position(|w| {
+    !aspc_runs(cmd, sub).is_empty()
+}
+
+/// The words after `aspc` in each simple command that runs `aspc ... <sub>`,
+/// with backslashes taken out. Global options before the subcommand
+/// (`aspc --color always baseline`) don't hide it.
+fn aspc_runs(cmd: &str, sub: &str) -> Vec<Vec<String>> {
+    simple_commands(cmd)
+        .iter()
+        .filter_map(|words| {
+            let i = words.iter().position(|w| {
                 let name = w.rsplit(['/', '\\']).next().unwrap_or(w).replace('\\', "");
                 let bare = w.replace('\\', "");
                 let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
                 ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
-            })
-            .is_some_and(|i| words[i + 1..].iter().any(|w| w.replace('\\', "") == sub))
-    })
+            })?;
+            let args: Vec<String> = words[i + 1..].iter().map(|w| w.replace('\\', "")).collect();
+            args.iter().any(|w| w == sub).then_some(args)
+        })
+        .collect()
 }
 
 /// The simple commands in a shell line, each as its words, read the way the
@@ -1907,6 +1916,19 @@ mod tests {
             assert_eq!(eval_hook(&s, &bash("aspc baseline"), &r).decision, "ask");
         }
         assert_ne!(eval_hook(&s, &bash("aspc baseline --prune"), &r).decision, "ask");
+        if !architect_mode() {
+            for cmd in [
+                "aspc --color always baseline",
+                "aspc --color=never baseline",
+                "aspc --spec repo.aspc baseline",
+                "./bin/aspc  baseline",
+                "aspc baseline; echo --prune",
+                "aspc baseline --prune && aspc baseline",
+            ] {
+                assert_eq!(eval_hook(&s, &bash(cmd), &r).decision, "ask", "{cmd}");
+            }
+        }
+        assert_ne!(eval_hook(&s, &bash("aspc --color never baseline --prune"), &r).decision, "ask");
         let _ = std::fs::remove_dir_all(d);
     }
 

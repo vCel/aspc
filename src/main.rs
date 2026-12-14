@@ -136,6 +136,36 @@ enum ColorWhen {
     Never,
 }
 
+fn set_color(c: ColorWhen) {
+    match c {
+        ColorWhen::Auto => {}
+        ColorWhen::Always => anstream::ColorChoice::Always.write_global(),
+        ColorWhen::Never => anstream::ColorChoice::Never.write_global(),
+    }
+}
+
+/// The last `--color <when>` or `--color=<when>` before a bare `--`, read
+/// before clap parses the arguments. Unknown values are left for clap to
+/// report.
+fn color_arg(args: impl Iterator<Item = String>) -> Option<ColorWhen> {
+    let mut found = None;
+    let mut args = args.peekable();
+    while let Some(a) = args.next() {
+        if a == "--" {
+            break;
+        }
+        let value = match a.strip_prefix("--color") {
+            Some("") => args.next(),
+            Some(rest) => rest.strip_prefix('=').map(String::from),
+            None => None,
+        };
+        if let Some(v) = value.and_then(|v| ColorWhen::from_str(&v, true).ok()) {
+            found = Some(v);
+        }
+    }
+    found
+}
+
 fn print_violations(vs: &[checker::Violation]) {
     for v in vs {
         anstream::println!("{}", v.render_styled());
@@ -162,12 +192,13 @@ fn load(spec: &Path, root: &Path) -> Result<ast::Spec, ExitCode> {
 }
 
 fn main() -> ExitCode {
-    let mut cli = Cli::parse();
-    match cli.color {
-        ColorWhen::Auto => {}
-        ColorWhen::Always => anstream::ColorChoice::Always.write_global(),
-        ColorWhen::Never => anstream::ColorChoice::Never.write_global(),
+    // Set the colour choice before clap reads the arguments, so its own help
+    // and error messages follow `--color` too.
+    if let Some(c) = color_arg(std::env::args().skip(1)) {
+        set_color(c);
     }
+    let mut cli = Cli::parse();
+    set_color(cli.color);
     if cli.spec.is_relative()
         && let Ok(cwd) = std::env::current_dir() {
             cli.spec = paths::clean(&cwd.join(&cli.spec));

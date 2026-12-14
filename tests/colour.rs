@@ -55,3 +55,20 @@ fn no_color_wins_over_auto() {
     let d = repo("no-color");
     assert_eq!(check(&d, &[], &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")]), PLAIN);
 }
+
+#[test]
+fn help_follows_the_colour_choice() {
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aspc"));
+        cmd.args(args).env_remove("NO_COLOR").env_remove("CLICOLOR_FORCE").env_remove("CLICOLOR");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(!run(&["--color", "never", "--help"], &[("CLICOLOR_FORCE", "1")]).contains('\x1b'));
+    assert!(run(&["--color", "always", "--help"], &[]).contains('\x1b'));
+    assert!(run(&["--color=always", "check", "--nope"], &[]).contains('\x1b'));
+    assert!(!run(&["--color=never", "check", "--nope"], &[("CLICOLOR_FORCE", "1")]).contains('\x1b'));
+}
