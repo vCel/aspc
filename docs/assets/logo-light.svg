@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="120" viewBox="0 0 700 120"
+role="img" aria-label="aspc: architecture rules your coding agents follow">
+<g transform="translate(24,20) scale(1.25)">
+<rect width="64" height="64" rx="14" fill="#257de0"/>
+<rect x="12" y="15" width="26" height="8" rx="4" fill="#ffffff"/>
+<rect x="12" y="28" width="40" height="8" rx="4" fill="#ffffff" fill-opacity="0.85"/>
+<rect x="12" y="41" width="40" height="8" rx="4" fill="#ffffff" fill-opacity="0.6"/>
+<path d="M42 17.5 l4 4 l8 -9" fill="none" stroke="#ffffff" stroke-width="4"
+stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="124" y="70" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="52" font-weight="700"
+fill="#191919" letter-spacing="-1">aspc</text>
+<text x="128" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" fill="#666666">Architecture rules your coding agents follow, checked on every edit.</text>
+</svg>

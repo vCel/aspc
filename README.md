@@ -1,8 +1,25 @@
-# aspc
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img alt="aspc" src="docs/assets/logo-light.svg" width="620">
+  </picture>
+</h1>
+
+<p align="center">
+  <a href="https://github.com/vCel/aspc/actions/workflows/rust.yml"><img alt="CI" src="https://github.com/vCel/aspc/actions/workflows/rust.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="docs/assets/badge-license.svg"></a>
+  <a href="Cargo.toml"><img alt="Rust 2021 edition" src="docs/assets/badge-rust.svg"></a>
+  <a href="CHANGELOG.md"><img alt="Version 0.13.0" src="docs/assets/badge-version.svg"></a>
+  <a href="docs/GETTING_STARTED.md"><img alt="Works with 6 coding tools" src="docs/assets/badge-agents.svg"></a>
+</p>
 
 aspc (Agent Spec) keeps coding agents inside your architecture. You write the
 rules once in `repo.aspc`, and aspc checks every file against them, feeds the
 breaks back to the agent while it works, and gates pull requests in CI.
+
+<p align="center">
+  <img alt="Terminal demo: aspc check reports a raw button and a fetch call in a feature, then passes after the fix" src="docs/assets/demo.svg" width="880">
+</p>
 
 ```aspc
 cmds:
@@ -49,6 +66,61 @@ if the file still breaks it.
   `// aspc-allow <id>: reason`, and CI lists every new one.
 - **Tests its own rules**: `fails:` and `passes:` examples under a rule run
   every time the spec loads.
+
+## AGENTS.md vs aspc
+
+The same rules, written two ways ([full example](docs/EXAMPLES.md#1-a-layered-app)):
+
+<table>
+<tr><th>Plain AGENTS.md</th><th>repo.aspc</th></tr>
+<tr>
+<td valign="top">
+
+```md
+- src/ui must not import from features
+  or app.
+- src/features may import from src/ui only.
+- In features, never use a raw <button>;
+  use the components in src/ui.
+- In features, never call fetch() directly;
+  use the api client in src/app/api.ts.
+- Before finishing, make sure none of
+  these rules are broken.
+```
+
+</td>
+<td valign="top">
+
+```aspc
+layer ui src/ui/**:
+  uses none
+layer features src/features/**:
+  uses ui
+  !ast <button -> ui/Button
+  !ast fetch( -> "use src/app/api.ts"
+on write:
+  if check_fail:
+    deny
+on turn_end:
+  check
+```
+
+</td>
+</tr>
+<tr>
+<td valign="top">The agent reads the rules and follows them if it remembers to.</td>
+<td valign="top">The agent reads the same rules, and every edit is checked: a break goes straight back to the agent, and new breaks fail CI.</td>
+</tr>
+</table>
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
+    <img alt="aspc init turns repo.aspc into an AGENTS.md block, hooks for six coding tools and a pre-commit hook. The hooks check each edit while the agent works, and aspc diff checks pull requests in CI." src="docs/assets/how-it-works-light.svg" width="900">
+  </picture>
+</p>
 
 ## Get started
 
@@ -115,6 +187,13 @@ rerun them on your own machine.
 import allowlist, `!ast` rules and function limits), with a rule break in one
 features file in 30. Each time is the median of several runs, including
 process start.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
+    <img alt="aspc check takes 31 ms on 300 files, 222 ms on 3,000 and 683 ms on 10,000. The hook before a tool call takes 3.5, 4.5 and 7.5 ms; the hook after an edit takes 4.6, 8.1 and 15.6 ms." src="docs/assets/speed-light.svg" width="900">
+  </picture>
+</p>
 
 | Repo | `aspc check` (whole repo) | Hook before a tool call | Hook after an edit |
 |---|---|---|---|

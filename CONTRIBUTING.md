@@ -36,7 +36,11 @@ warnings.
 3. If you change the language or a command, update
    [docs/LANGUAGE.md](docs/LANGUAGE.md), the `aspc explain` entry in
    `src/explain.rs`, and [CHANGELOG.md](CHANGELOG.md).
-4. Open a pull request that says what changed and why. Small, focused pull
+4. If you change aspc's output, the version or the measured numbers, redraw
+   the README images: `python3 docs/assets/gen/make_assets.py`, and
+   `python3 docs/assets/gen/make_demo.py target/release/aspc` after a
+   release build.
+5. Open a pull request that says what changed and why. Small, focused pull
    requests are easier to review.
 
 By sending a contribution, you agree that it is released under the project's
