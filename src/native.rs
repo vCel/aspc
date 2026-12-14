@@ -101,7 +101,8 @@ fn opencode_value(rule: &str, decision: &str) -> Option<Value> {
 }
 
 /// Merges aspc's entries into an OpenCode config: drops the ones aspc wrote
-/// last time (`previous`), keeps the user's, appends the new ones last.
+/// last time (`previous`, one copy each), keeps the user's, appends the new
+/// ones last.
 pub fn merge_opencode(existing: Value, previous: &[Value], new: &[Value]) -> Result<Value, String> {
     let mut obj = match existing {
         Value::Object(m) => m,
@@ -113,7 +114,13 @@ pub fn merge_opencode(existing: Value, previous: &[Value], new: &[Value]) -> Res
         None | Some(Value::Null) => Vec::new(),
         Some(_) => return Err("`permissions` in the OpenCode config must be a list".into()),
     };
-    list.retain(|e| !previous.contains(e));
+    // Take out one copy of each entry aspc wrote, from the end, where aspc
+    // put them. An entry the user wrote that happens to be the same stays.
+    for p in previous.iter().rev() {
+        if let Some(i) = list.iter().rposition(|e| e == p) {
+            list.remove(i);
+        }
+    }
     list.extend(new.iter().cloned());
     obj.insert("permissions".into(), Value::Array(list));
     Ok(Value::Object(obj))
@@ -150,10 +157,18 @@ pub fn write_native(
     let prev = read_record(root);
     let mut rec = Map::new();
 
+    let path = root.join(CODEX_RULES);
+    let ours = match fs::read_to_string(&path) {
+        Ok(t) => Some(t.contains(mark)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if codex => return Err(format!("can't read {CODEX_RULES} ({e}); init won't overwrite it")),
+        Err(e) => {
+            eprintln!("warning: can't read {CODEX_RULES} ({e}); init left it alone");
+            Some(false)
+        }
+    };
     if codex {
-        let path = root.join(CODEX_RULES);
-        let ours = fs::read_to_string(&path).map(|t| t.contains(mark)).unwrap_or(true);
-        if ours {
+        if ours != Some(false) {
             fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
             fs::write(&path, codex_rules_text(mark, &pairs)).map_err(|e| e.to_string())?;
             written.push(CODEX_RULES.to_string());
@@ -163,39 +178,71 @@ pub fn write_native(
         } else {
             eprintln!("warning: {CODEX_RULES} exists and isn't aspc's; init left it alone");
         }
+    } else if ours == Some(true) {
+        // Codex is no longer a target: its rules go with it.
+        fs::remove_file(&path).map_err(|e| format!("can't remove {CODEX_RULES}: {e}"))?;
+        written.push(format!("{CODEX_RULES} (removed)"));
     }
 
-    if opencode {
+    let previous = record_list(&prev, "opencode_entries");
+    if opencode || !previous.is_empty() {
         let rel = if root.join("opencode.jsonc").exists() { "opencode.jsonc" } else { "opencode.json" };
         let path = root.join(rel);
         let existing = match fs::read_to_string(&path) {
             Ok(t) if t.trim().is_empty() => Ok(Value::Null),
             Ok(t) => serde_json::from_str::<Value>(&t).map_err(|_| ()),
-            Err(_) => Ok(Value::Null),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(e) if opencode => return Err(format!("can't read {rel} ({e}); init won't overwrite it")),
+            Err(_) => Err(()),
         };
-        let new: Vec<Value> = pairs.iter().filter_map(|(r, d)| opencode_value(r, d)).collect();
-        let previous = record_list(&prev, "opencode_entries");
+        let new: Vec<Value> = if opencode {
+            pairs.iter().filter_map(|(r, d)| opencode_value(r, d)).collect()
+        } else {
+            Vec::new()
+        };
+        let absent = !path.exists();
         match existing.map(|v| merge_opencode(v, &previous, &new)) {
+            // OpenCode retired and no config left: nothing to take out.
+            Ok(Ok(_)) if !opencode && absent => {}
             Ok(Ok(merged)) => {
                 let text = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())? + "\n";
                 fs::write(&path, text).map_err(|e| e.to_string())?;
-                written.push(rel.to_string());
-                let covered: Vec<Value> =
-                    asks.iter().filter(|r| opencode_entry(r).is_some()).map(|r| json!(r)).collect();
-                rec.insert("opencode".into(), Value::Array(covered));
-                rec.insert("opencode_entries".into(), Value::Array(new));
+                if opencode {
+                    written.push(rel.to_string());
+                    let covered: Vec<Value> =
+                        asks.iter().filter(|r| opencode_entry(r).is_some()).map(|r| json!(r)).collect();
+                    rec.insert("opencode".into(), Value::Array(covered));
+                    rec.insert("opencode_entries".into(), Value::Array(new));
+                } else {
+                    written.push(format!("{rel} (aspc's permissions removed)"));
+                }
             }
-            Ok(Err(e)) => eprintln!("warning: {rel}: {e}; init left it alone"),
-            Err(()) => eprintln!(
-                "warning: {rel} has comments or isn't plain JSON, so init can't add aspc's permissions; \
-                 asks in OpenCode will use `aspc approve` instead"
-            ),
+            failed => {
+                match failed {
+                    Ok(Err(e)) => eprintln!("warning: {rel}: {e}; init left it alone"),
+                    _ if opencode => eprintln!(
+                        "warning: {rel} has comments or isn't plain JSON, so init can't add aspc's permissions; \
+                         asks in OpenCode will use `aspc approve` instead"
+                    ),
+                    _ => eprintln!(
+                        "warning: {rel} has comments or isn't plain JSON, so init can't take out the \
+                         permissions aspc added earlier; remove them by hand"
+                    ),
+                }
+                // Keep track of what aspc added earlier, so a later init can
+                // still take it out.
+                if !previous.is_empty() {
+                    rec.insert("opencode_entries".into(), Value::Array(previous));
+                }
+            }
         }
     }
 
     let path = root.join(RECORD);
     if rec.is_empty() {
-        let _ = fs::remove_file(&path);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("can't remove {RECORD}: {e}"))?;
+        }
     } else {
         fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(&Value::Object(rec)).map_err(|e| e.to_string())? + "\n";
@@ -205,13 +252,49 @@ pub fn write_native(
     Ok(written)
 }
 
-/// Will this tool prompt for this ask rule itself, because init copied it
-/// into the tool's own settings? `tool` is "codex" or "opencode".
+/// Will this tool prompt for this ask rule itself? Only when init copied it
+/// into the tool's settings (the record says so) and the settings still hold
+/// it now: someone may have edited or removed them since.
 pub fn covers(root: &Path, tool: &str, rule: &str) -> bool {
-    read_record(root)
+    let recorded = read_record(root)
         .get(tool)
         .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(rule)))
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(rule)));
+    recorded
+        && match tool {
+            "codex" => codex_still_asks(root, rule),
+            "opencode" => opencode_still_asks(root, rule),
+            _ => false,
+        }
+}
+
+fn codex_still_asks(root: &Path, rule: &str) -> bool {
+    let Some(words) = codex_pattern(rule) else { return false };
+    let pattern: Vec<String> = words.iter().map(|w| starlark(w)).collect();
+    let block = format!(
+        "pattern = [{}],\n    decision = \"prompt\",\n    justification = {},\n",
+        pattern.join(", "),
+        starlark(&format!("aspc: {rule}"))
+    );
+    fs::read_to_string(root.join(CODEX_RULES)).is_ok_and(|t| t.contains(&block))
+}
+
+/// The ask entry is still there, and nothing after it could let the call
+/// through (OpenCode goes by the last entry that matches).
+fn opencode_still_asks(root: &Path, rule: &str) -> bool {
+    let Some(want) = opencode_value(rule, "ask") else { return false };
+    let rel = if root.join("opencode.jsonc").exists() { "opencode.jsonc" } else { "opencode.json" };
+    let Some(cfg) = fs::read_to_string(root.join(rel)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return false;
+    };
+    let Some(list) = cfg.get("permissions").and_then(Value::as_array) else { return false };
+    let Some(at) = list.iter().rposition(|e| *e == want) else { return false };
+    list[at + 1..].iter().all(|e| {
+        let action = e.get("action").and_then(Value::as_str).unwrap_or("*");
+        let effect = e.get("effect").and_then(Value::as_str).unwrap_or("");
+        (action != want["action"] && action != "*") || effect == "ask" || effect == "deny"
+    })
 }
 
 #[cfg(test)]
@@ -243,6 +326,57 @@ mod tests {
         let merged = merge_opencode(cfg, std::slice::from_ref(&old), std::slice::from_ref(&new)).unwrap();
         assert_eq!(merged["model"], "x");
         assert_eq!(merged["permissions"], json!([user, new]));
+    }
+
+    #[test]
+    fn merge_takes_out_one_copy_of_each_aspc_entry() {
+        let same = json!({ "action": "shell", "resource": "npm install *", "effect": "ask" });
+        // The user wrote the same entry aspc writes; aspc's copy is the last one.
+        let cfg = json!({ "permissions": [same, same] });
+        let merged = merge_opencode(cfg, std::slice::from_ref(&same), &[]).unwrap();
+        assert_eq!(merged["permissions"], json!([same]));
+    }
+
+    #[test]
+    fn dropped_tools_lose_aspcs_rules() {
+        let dir = std::env::temp_dir().join(format!("aspc-native-drop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let user = json!({ "action": "shell", "resource": "*", "effect": "allow" });
+        fs::write(dir.join("opencode.json"), json!({ "permissions": [user] }).to_string()).unwrap();
+        let asks = vec!["Bash(npm install:*)".to_string()];
+        write_native(&dir, "MARK", &asks, &[], true, true).unwrap();
+        assert!(dir.join(CODEX_RULES).exists());
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        assert!(!dir.join(CODEX_RULES).exists());
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(cfg["permissions"], json!([user]));
+        assert!(!dir.join(RECORD).exists());
+        // A Codex rules file someone else wrote is never removed.
+        fs::write(dir.join(CODEX_RULES), "prefix_rule(pattern = [\"ls\"])\n").unwrap();
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        assert!(dir.join(CODEX_RULES).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ownership_survives_a_config_init_cant_parse() {
+        let dir = std::env::temp_dir().join(format!("aspc-native-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asks = vec!["Bash(npm install:*)".to_string()];
+        write_native(&dir, "MARK", &asks, &[], false, true).unwrap();
+        let good = fs::read_to_string(dir.join("opencode.json")).unwrap();
+        // Someone adds a comment; init can't edit the file, but still knows
+        // which entries are aspc's for when the file is plain JSON again.
+        fs::write(dir.join("opencode.json"), format!("// mine\n{good}")).unwrap();
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        assert!(!record_list(&read_record(&dir), "opencode_entries").is_empty());
+        fs::write(dir.join("opencode.json"), &good).unwrap();
+        write_native(&dir, "MARK", &asks, &[], false, false).unwrap();
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(cfg["permissions"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

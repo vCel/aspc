@@ -1,3 +1,23 @@
+# Unreleased
+
+## Added
+- `native_asks: off` in `config`: aspc asks itself, with `aspc approve`, even
+  in Codex and OpenCode. `init` then copies only `deny` rules into their
+  settings. Default `on`.
+
+## Changed
+- Before handing an ask to Codex's or OpenCode's own prompt, aspc checks that
+  their settings still hold the rule, and asks itself if they don't.
+- `aspc init` takes out what it set up for tools no longer in `targets:`:
+  their hooks, the files it wrote, and its Codex and OpenCode permission
+  rules. Your own hooks and entries stay.
+- OpenCode: `init` takes out one copy of each entry it added earlier, from
+  the end, so an identical entry of yours is kept. It also keeps track of its
+  entries when `opencode.json` can't be edited, to take them out later.
+- Cline: finishing a task (`attempt_completion`) gets `pre_tool` rules and
+  `config` asks and denies first, every time, before the once-only end of
+  turn check.
+
 # aspc 0.13.0
 
 aspc's hooks now work in Codex, Z Code, Cline, Antigravity and OpenCode, not

@@ -20,6 +20,9 @@ pub struct AgentConfig {
     pub cmds: BTreeMap<String, String>,
     /// Coding tools `init` sets up hooks for (`claude` when empty).
     pub targets: Vec<String>,
+    /// `on` (default): Codex and OpenCode ask for `config: ask:` rules with
+    /// their own prompt. `off`: aspc asks itself (with `aspc approve`).
+    pub native_asks: Option<String>,
 }
 
 impl AgentConfig {
@@ -36,6 +39,7 @@ impl AgentConfig {
             && self.missing_skill.is_none()
             && self.cmds.is_empty()
             && self.targets.is_empty()
+            && self.native_asks.is_none()
     }
 }
 

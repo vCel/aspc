@@ -74,6 +74,7 @@ config:
   skills: release-notes
   missing_skill: warn
   targets: claude, codex
+  native_asks: on
 ```
 
 | Key | Meaning |
@@ -87,6 +88,7 @@ config:
 | `skills` | Skills that count as available even without a `SKILL.md`. |
 | `missing_skill` | Same as `missing_agent`, for `skill.x`. |
 | `targets` | Coding tools `aspc init` sets up hooks for: `claude`, `codex`, `zcode`, `cline`, `antigravity`, `opencode`, or `all`. Default: `claude`. See [Coding tools](#coding-tools). |
+| `native_asks` | `on` (default): Codex and OpenCode ask for `ask` rules with their own prompt. `off`: aspc asks itself, with `aspc approve`, in every tool. See [Coding tools](#coding-tools). |
 
 Unknown keys are an error. `max_turns` is accepted but ignored (removed in 0.3.1).
 
@@ -431,6 +433,21 @@ permission settings, and the tool shows its own approval prompt:
 `.aspc/native.json` records which rules were copied. Run `aspc init` again
 after you change `ask` or `deny`.
 
+Before letting an ask through to the tool's prompt, aspc checks that the
+tool's settings still hold the rule: `.codex/rules/aspc.rules` still has its
+`prompt` rule, and in OpenCode aspc's entry is still there with no `allow`
+for the same kind of call after it. If someone edited or removed them, aspc
+asks itself again. aspc can't see whether the running tool has loaded the
+file, though. To have aspc ask itself every time, set `native_asks: off`:
+`init` then copies only `deny` rules, and every ask uses `aspc approve`, as in
+Cline.
+
+```aspc
+config:
+  targets: codex, opencode
+  native_asks: off
+```
+
 **Other asks.** Some asks can't go into a settings file: a `hook` that asks,
 an edit that adds an `aspc-allow` exception, `aspc baseline`, a rule the tool's
 format can't express, a chained shell command in OpenCode, and every ask in
@@ -457,9 +474,20 @@ backstop. Approvals are
 kept in `.aspc/approvals`, which `init` keeps out of git.
 
 **Finishing a task in Cline.** Cline finishes with the `attempt_completion`
-tool, so aspc runs `turn_end` before that call and cancels it once when rules
-still fail, as Stop does in the other tools. `TaskComplete` still adds
-feedback to the context.
+tool, so aspc checks that call twice. First as a tool call: `pre_tool` rules
+and `config` asks and denies apply to it like any other call (for example
+`if tool = attempt_completion: deny` with a `prompt` saying why), and
+they hold every time. Then as the end of a turn: aspc runs `turn_end` and
+cancels the call once when rules still fail, as Stop does in the other tools.
+`TaskComplete` still adds feedback to the context.
+
+**Removing a tool.** When you take a tool out of `targets:` and run
+`aspc init`, aspc takes out what it set up there: its hooks (keeping yours),
+the files it wrote in full, and its entries in Codex's and OpenCode's
+permission settings. For Claude Code only the hooks come out of
+`.claude/settings.json`; the permissions stay, since they're merged with
+yours. In OpenCode aspc takes out one copy of each entry it added, so an
+identical entry you wrote yourself stays.
 
 Notes:
 

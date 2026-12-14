@@ -151,7 +151,8 @@ own approval prompt. Claude Code, Z Code and Antigravity prompt from the hook.
 For Codex and OpenCode, `init` copies your `ask` and `deny` rules into their
 own permission settings (`.codex/rules/aspc.rules` and the `permissions` list
 in `opencode.json`), so they prompt too. Codex reads those rules once you
-trust the project.
+trust the project. If you'd rather aspc asked itself there too, add
+`native_asks: off` to `config`.
 
 Cline has no permission settings, and a few asks can't be written into one
 (see "Other asks" in docs/LANGUAGE.md). For those the agent tells you a code
@@ -198,7 +199,8 @@ ASPC_ARCHITECT=1 git add -A && ASPC_ARCHITECT=1 git commit -m "Update aspc rules
 ```
 
 `aspc init` can write new settings files (for example `.codex/hooks.json`
-when you add a target). `git add -A` stages those too, where `git commit -a`
+when you add a target), and takes its hooks out of a tool you removed from
+`targets:`. `git add -A` stages those too, where `git commit -a`
 would leave them out; check `git status` first if you have other work in
 progress.
 
