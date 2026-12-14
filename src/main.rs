@@ -147,15 +147,18 @@ fn set_color(c: ColorWhen) {
 /// The last `--color <when>` or `--color=<when>` before a bare `--`, read
 /// before clap parses the arguments. Unknown values are left for clap to
 /// report.
-fn color_arg(args: impl Iterator<Item = String>) -> Option<ColorWhen> {
+fn color_arg(args: impl Iterator<Item = std::ffi::OsString>) -> Option<ColorWhen> {
+    // Read the words as the OS gave them: a path that isn't valid Unicode is
+    // still fine for clap, so it must not stop this scan either.
     let mut found = None;
     let mut args = args.peekable();
     while let Some(a) = args.next() {
+        let Some(a) = a.to_str() else { continue };
         if a == "--" {
             break;
         }
         let value = match a.strip_prefix("--color") {
-            Some("") => args.next(),
+            Some("") => args.next().and_then(|v| v.into_string().ok()),
             Some(rest) => rest.strip_prefix('=').map(String::from),
             None => None,
         };
@@ -194,7 +197,7 @@ fn load(spec: &Path, root: &Path) -> Result<ast::Spec, ExitCode> {
 fn main() -> ExitCode {
     // Set the colour choice before clap reads the arguments, so its own help
     // and error messages follow `--color` too.
-    if let Some(c) = color_arg(std::env::args().skip(1)) {
+    if let Some(c) = color_arg(std::env::args_os().skip(1)) {
         set_color(c);
     }
     let mut cli = Cli::parse();

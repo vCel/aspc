@@ -492,7 +492,8 @@ next try of that exact action goes through, once, within 15 minutes. The code
 is tied to the tool, the command, the files, the text the edit writes or
 replaces in each, and the task, so an edit with other content needs its own
 approval. Agents can't approve themselves through their tools: commands that
-run `aspc ... approve` (with any spacing, quoting or options) and `.aspc/approvals` are
+run `aspc ... approve` (with any spacing, quoting or options, also inside a
+script passed to `sh -c`, `eval`, `cmd /c` or `pwsh -c`) and `.aspc/approvals` are
 refused, and `.aspc/` can't be edited. A command that builds those words at
 run time can still hide them, and an agent with full shell access could get
 around this file, so the

@@ -545,11 +545,14 @@ fn runs_aspc(cmd: &str, sub: &str) -> bool {
     !aspc_runs(cmd, sub).is_empty()
 }
 
-/// The words after `aspc` in each simple command that runs `aspc ... <sub>`,
-/// with backslashes taken out. Global options before the subcommand
-/// (`aspc --color always baseline`) don't hide it.
+/// The words after `aspc` in each simple command that runs `aspc <sub>`,
+/// with backslashes taken out. `<sub>` must be the subcommand itself: global
+/// options before it (`aspc --color always baseline`) don't hide it, and an
+/// option's value (`aspc check --root baseline`) isn't taken for it. Scripts
+/// handed to a shell (`sh -c '...'`, `eval '...'`, `cmd /c ...`,
+/// `pwsh -c ...`) are read too.
 fn aspc_runs(cmd: &str, sub: &str) -> Vec<Vec<String>> {
-    simple_commands(cmd)
+    commands_with_scripts(cmd, 0)
         .iter()
         .filter_map(|words| {
             let i = words.iter().position(|w| {
@@ -559,9 +562,97 @@ fn aspc_runs(cmd: &str, sub: &str) -> Vec<Vec<String>> {
                 ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
             })?;
             let args: Vec<String> = words[i + 1..].iter().map(|w| w.replace('\\', "")).collect();
-            args.iter().any(|w| w == sub).then_some(args)
+            (subcommand(&args) == Some(sub)).then_some(args)
         })
         .collect()
+}
+
+/// The subcommand in the words after `aspc`: the first word that isn't an
+/// option or the value of one.
+fn subcommand(args: &[String]) -> Option<&str> {
+    const TAKES_VALUE: &[&str] = &["--spec", "--color", "--root"];
+    let mut words = args.iter();
+    while let Some(w) = words.next() {
+        if w == "--" {
+            return words.next().map(String::as_str);
+        }
+        if TAKES_VALUE.contains(&w.as_str()) {
+            words.next();
+        } else if !w.starts_with('-') {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// `simple_commands`, plus the commands inside any script a command hands to
+/// a shell, read the same way (a few levels deep).
+fn commands_with_scripts(cmd: &str, depth: usize) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for words in simple_commands(cmd) {
+        if depth < 4 {
+            for script in shell_scripts(&words) {
+                out.extend(commands_with_scripts(&script, depth + 1));
+            }
+        }
+        out.push(words);
+    }
+    out
+}
+
+/// The scripts a command passes to a shell to run: the word after
+/// `sh -c` (or `bash -lc`, `zsh -ec`, ...), the rest of the words after
+/// `eval`, `cmd /c` or `pwsh -c`.
+fn shell_scripts(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let name = w.rsplit(['/', '\\']).next().unwrap_or(w).to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        let rest = &words[i + 1..];
+        match name {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "busybox" => {
+                // Options come first; `-o name` takes a value; a cluster with
+                // `c` in it means the first word after the options is a script.
+                let mut has_c = false;
+                let mut j = 0;
+                while j < rest.len() {
+                    let r = &rest[j];
+                    if r == "sh" && name == "busybox" {
+                        j += 1;
+                    } else if r == "-o" || r == "+o" {
+                        j += 2;
+                    } else if r == "--" {
+                        j += 1;
+                        break;
+                    } else if let Some(flags) = r.strip_prefix('-').or_else(|| r.strip_prefix('+')) {
+                        has_c |= !r.starts_with("--") && flags.contains('c');
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if has_c && let Some(script) = rest.get(j) {
+                    out.push(script.clone());
+                }
+            }
+            "eval" => out.push(rest.join(" ")),
+            "cmd" => {
+                if let Some(k) = rest.iter().position(|r| r.eq_ignore_ascii_case("/c") || r.eq_ignore_ascii_case("/k")) {
+                    out.push(rest[k + 1..].join(" "));
+                }
+            }
+            "pwsh" | "powershell" => {
+                if let Some(k) = rest.iter().position(|r| {
+                    let r = r.to_ascii_lowercase();
+                    r == "-c" || r == "-command" || r == "/c" || r == "/command"
+                }) {
+                    out.push(rest[k + 1..].join(" "));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The simple commands in a shell line, each as its words, read the way the
@@ -1916,6 +2007,8 @@ mod tests {
             assert_eq!(eval_hook(&s, &bash("aspc baseline"), &r).decision, "ask");
         }
         assert_ne!(eval_hook(&s, &bash("aspc baseline --prune"), &r).decision, "ask");
+        // `baseline` as an option's value is no baseline run.
+        assert_ne!(eval_hook(&s, &bash("aspc check --root baseline"), &r).decision, "ask");
         if !architect_mode() {
             for cmd in [
                 "aspc --color always baseline",
@@ -1923,6 +2016,9 @@ mod tests {
                 "aspc --spec repo.aspc baseline",
                 "./bin/aspc  baseline",
                 "aspc baseline; echo --prune",
+                "sh -c 'aspc baseline'",
+                "bash -lc \"cd sub && aspc baseline\"",
+                "eval aspc baseline",
                 "aspc baseline --prune && aspc baseline",
             ] {
                 assert_eq!(eval_hook(&s, &bash(cmd), &r).decision, "ask", "{cmd}");
@@ -2294,10 +2390,24 @@ mod tests {
             "aspc \\\n  approve 0123abcd",
             "aspc a\\pprove 0123abcd",
             "C:\\tools\\aspc.exe approve 0123abcd",
+            "sh -c 'aspc approve 0123abcd'",
+            "bash -lc \"aspc approve 0123abcd\"",
+            "/bin/bash -o pipefail -c 'aspc approve 0123abcd'",
+            "sh -c \"bash -c 'aspc approve 0123abcd'\"",
+            "eval 'aspc approve 0123abcd'",
+            "cmd /c aspc approve 0123abcd",
+            "pwsh -Command \"aspc approve 0123abcd\"",
         ] {
             assert!(runs_aspc_approve(cmd), "{cmd}");
         }
-        for cmd in ["aspc check", "echo approve; aspc check", "npm run approve"] {
+        for cmd in [
+            "aspc check",
+            "echo approve; aspc check",
+            "npm run approve",
+            "aspc check --root approve",
+            "sh -c 'aspc check' approve",
+            "bash approve.sh",
+        ] {
             assert!(!runs_aspc_approve(cmd), "{cmd}");
         }
         assert!(runs_aspc("aspc --spec other.aspc init", "init"));

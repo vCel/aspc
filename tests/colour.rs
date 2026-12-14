@@ -72,3 +72,20 @@ fn help_follows_the_colour_choice() {
     assert!(run(&["--color=always", "check", "--nope"], &[]).contains('\x1b'));
     assert!(!run(&["--color=never", "check", "--nope"], &[("CLICOLOR_FORCE", "1")]).contains('\x1b'));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_not_unicode_still_reaches_aspc() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let d = repo("bytes");
+    let out = Command::new(env!("CARGO_BIN_EXE_aspc"))
+        .arg("--spec")
+        .arg(OsStr::from_bytes(b"missing-\xff.aspc"))
+        .arg("check")
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    // A missing spec is aspc's own error (exit 2), not a crash (101).
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
