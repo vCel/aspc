@@ -649,13 +649,27 @@ fn program(words: &[String]) -> Option<usize> {
 /// never less.
 fn text_may_run_aspc(cmd: &str, sub: &str) -> bool {
     let reads = |words: &[String]| {
-        // pruned[i]: a `--prune` comes at or after word i.
-        let mut pruned = vec![false; words.len() + 1];
-        for i in (0..words.len()).rev() {
-            pruned[i] = pruned[i + 1] || words[i] == "--prune";
+        let bare: Vec<String> = words.iter().map(|w| w.replace('\\', "")).collect();
+        let n = bare.len();
+        // pruned[i]: a `--prune` comes at or after word i. sub_at[i]: where
+        // `subcommand(&words[i..])` lands, worked out once for every i.
+        let mut pruned = vec![false; n + 1];
+        let mut sub_at: Vec<Option<usize>> = vec![None; n + 2];
+        for i in (0..n).rev() {
+            pruned[i] = pruned[i + 1] || bare[i] == "--prune";
+            let w = bare[i].as_str();
+            sub_at[i] = if w == "--" {
+                (i + 1 < n).then_some(i + 1)
+            } else if SUBCOMMAND_OPTIONS_WITH_VALUES.contains(&w) {
+                sub_at[i + 2]
+            } else if w.starts_with('-') {
+                sub_at[i + 1]
+            } else {
+                Some(i)
+            };
         }
         words.iter().enumerate().any(|(i, w)| {
-            is_aspc(w) && subcommand(&words[i + 1..]).as_deref() == Some(sub) && (sub != "baseline" || !pruned[i + 1])
+            is_aspc(w) && sub_at[i + 1].is_some_and(|j| bare[j] == sub) && (sub != "baseline" || !pruned[i + 1])
         })
     };
     unquote_words(cmd).split(|c: char| ";&|\n()#'\"`[],".contains(c)).any(|segment| {
@@ -735,8 +749,11 @@ fn text_words(text: &str) -> Vec<String> {
 
 /// The subcommand in the words after `aspc`: the first word that isn't an
 /// option or the value of one.
+/// aspc's options that take the next word as their value.
+const SUBCOMMAND_OPTIONS_WITH_VALUES: &[&str] = &["--spec", "--color", "--root"];
+
 fn subcommand(args: &[String]) -> Option<String> {
-    const TAKES_VALUE: &[&str] = &["--spec", "--color", "--root"];
+    const TAKES_VALUE: &[&str] = SUBCOMMAND_OPTIONS_WITH_VALUES;
     let mut words = args.iter().map(|w| w.replace('\\', ""));
     while let Some(w) = words.next() {
         if w == "--" {
@@ -2347,6 +2364,8 @@ mod tests {
             }
             // Many `aspc` words stay quick to read.
             let long = "aspc approve ".repeat(20_000);
+            let roots = "aspc --root ".repeat(20_000);
+            assert_ne!(eval_hook(&s, &bash(&format!("echo {roots}")), &r).decision, "deny");
             let started = std::time::Instant::now();
             assert_eq!(eval_hook(&s, &bash(&format!("echo {long}")), &r).decision, "ask");
             assert_eq!(eval_hook(&s, &bash(&format!("python3 -c '{} --prune'", "aspc baseline ".repeat(20_000))), &r).decision, "allow");
