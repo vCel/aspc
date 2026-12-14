@@ -18,6 +18,8 @@ pub struct AgentConfig {
     pub missing_skill: Option<String>, // "self" (default) | "warn" | "error"
     /// Named commands, usable as `run <name>` in hooks.
     pub cmds: BTreeMap<String, String>,
+    /// Coding tools `init` sets up hooks for (`claude` when empty).
+    pub targets: Vec<String>,
 }
 
 impl AgentConfig {
@@ -33,6 +35,7 @@ impl AgentConfig {
             && self.skills.is_empty()
             && self.missing_skill.is_none()
             && self.cmds.is_empty()
+            && self.targets.is_empty()
     }
 }
 

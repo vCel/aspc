@@ -130,6 +130,15 @@ pub fn is_protected(rel: &str) -> bool {
         || rel == ".claude"
         || rel.starts_with(".claude/")
         || rel.starts_with(".git/hooks/")
+        // other coding tools' hook settings, which run aspc
+        || rel == ".codex"
+        || rel.starts_with(".codex/")
+        || rel == ".zcode"
+        || rel.starts_with(".zcode/")
+        || rel == "zcode.json"
+        || rel.starts_with(".clinerules/hooks/")
+        || rel == ".agents/hooks.json"
+        || rel.starts_with(".opencode/plugins/")
 }
 
 #[cfg(test)]

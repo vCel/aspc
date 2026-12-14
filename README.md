@@ -33,9 +33,10 @@ if the file still breaks it.
   `!ast`, `!regex`), which layers may use which (`uses`), function and file
   size (`limit`), locked signatures (`lock`) and required tests (`test`).
   Code is parsed with tree-sitter for JS, TS, TSX, Rust and Python.
-- **Enforces while the agent works**: `aspc init` writes Claude Code hooks
-  and permissions to `.claude/settings.json`, so breaks are reported after
-  each edit and at the end of each turn.
+- **Enforces while the agent works**: `aspc init` writes hooks for Claude
+  Code, Codex, Z Code, Cline, Antigravity and OpenCode (`targets:` picks
+  them), so breaks are reported after each edit and at the end of each turn.
+  One spec works in all of them.
 - **Keeps agent context small**: `aspc init` writes the rules once into a
   block in `AGENTS.md` (linked from `CLAUDE.md`). Hooks send nothing while the
   code follows the rules, and `aspc explain <keyword>` explains one keyword
@@ -48,6 +49,11 @@ if the file still breaks it.
   `// aspc-allow <id>: reason`, and CI lists every new one.
 - **Tests its own rules**: `fails:` and `passes:` examples under a rule run
   every time the spec loads.
+
+## Get started
+
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) walks through install, a
+first spec, `aspc init` for each tool, and what then runs automatically.
 
 ## Install
 
@@ -63,12 +69,18 @@ cargo install --path .
 ```sh
 aspc check                # check the repo against repo.aspc
 aspc baseline             # in an existing repo: accept today's breaks
-aspc init                 # write AGENTS.md, CLAUDE.md, .claude/settings.json, pre-commit hook
+aspc init                 # write AGENTS.md, hook settings for each tool, pre-commit hook
 aspc explain              # list keywords; `aspc explain uses` for one
 aspc diff --base main     # in CI: fail on new breaks only
 ```
 
-Run `aspc init` again after you change `repo.aspc`.
+Run `aspc init` again after you change `repo.aspc`. To set up tools other
+than Claude Code, add them to `config`:
+
+```aspc
+config:
+  targets: claude, codex, opencode    # or: all
+```
 `examples/github-actions-aspc.yml` is a GitHub Actions workflow for `aspc diff`.
 
 ## Commands
@@ -94,6 +106,7 @@ agent can't get around is `aspc diff` in CI with branch protection.
 
 ## Docs
 
+- [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): set up aspc for your agents.
 - [docs/LANGUAGE.md](docs/LANGUAGE.md): the full language reference.
 - [docs/EXAMPLES.md](docs/EXAMPLES.md): worked examples, each compared with a plain AGENTS.md.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version.

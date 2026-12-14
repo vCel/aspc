@@ -2,12 +2,14 @@ mod ast;
 mod checker;
 mod explain;
 mod exporter;
+mod harness;
 mod hook;
 mod mcp;
 mod parser;
 mod paths;
 mod resolve;
 mod syntax;
+mod targets;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Read};
@@ -27,9 +29,15 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum HookFormat {
-    /// Claude Code's format when the input came from Claude Code, aspc's otherwise
+    /// Picked from the input: Claude Code's reply for Claude Code, Codex and Z Code
+    /// payloads, Cline's and Antigravity's for theirs, aspc's JSON otherwise
     Auto,
     Claude,
+    Codex,
+    Zcode,
+    Cline,
+    Antigravity,
+    Opencode,
     Aspc,
 }
 
@@ -52,7 +60,7 @@ enum Commands {
         /// Judge with the working tree's spec and lockfile instead of the base's
         #[arg(long)]
         spec_from_head: bool,
-        /// Don't report changes to specs, .aspc/, .claude/ or git hooks
+        /// Don't report changes to specs, .aspc/, agent hook settings or git hooks
         #[arg(long)]
         allow_spec_change: bool,
         /// Don't report new `aspc-allow` exceptions
@@ -96,7 +104,7 @@ enum Commands {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
-    /// Generate or update harness configs (.claude/settings.json, AGENTS.md, git pre-commit)
+    /// Generate or update harness configs (hook settings for each target, AGENTS.md, git pre-commit)
     Init {
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -266,6 +274,11 @@ fn main() -> ExitCode {
             let format = match format {
                 HookFormat::Auto => hook::Format::Auto,
                 HookFormat::Claude => hook::Format::Claude,
+                HookFormat::Codex => hook::Format::Codex,
+                HookFormat::Zcode => hook::Format::ZCode,
+                HookFormat::Cline => hook::Format::Cline,
+                HookFormat::Antigravity => hook::Format::Antigravity,
+                HookFormat::Opencode => hook::Format::OpenCode,
                 HookFormat::Aspc => hook::Format::Aspc,
             };
             let rp = paths::RootPaths::new(&root);

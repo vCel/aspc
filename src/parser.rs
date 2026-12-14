@@ -1001,6 +1001,17 @@ fn parse_config_entry(
             }
         }
         "skills" => cfg.skills.extend(parse_list(val)),
+        "targets" => {
+            for t in parse_list(val) {
+                if t != "all" && !crate::targets::KNOWN.contains(&t.as_str()) {
+                    return Err(format!(
+                        "{source}:{line_no}: unknown target `{t}` (use {}, or all)",
+                        crate::targets::KNOWN.join(", ")
+                    ));
+                }
+                cfg.targets.push(t);
+            }
+        }
         "missing_skill" => {
             let mode = unquote(val);
             match mode.as_str() {

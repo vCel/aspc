@@ -1,0 +1,408 @@
+//! `aspc init` for coding tools other than Claude Code: each tool's hook
+//! settings, all calling `.aspc/hook.sh`, which runs `aspc hook` from the
+//! project root with that tool's reply format.
+
+use crate::ast::Spec;
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::path::Path;
+
+/// Tools `targets:` may name.
+pub const KNOWN: &[&str] = &["claude", "codex", "zcode", "cline", "antigravity", "opencode"];
+
+/// Marks files aspc writes in full; a file without it is the user's and is left alone.
+const MARK: &str = "Managed by `aspc init` (edit the spec instead).";
+
+/// The tools init sets up: `targets:`, `all` for every tool, Claude Code alone by default.
+pub fn targets(spec: &Spec) -> Vec<String> {
+    let t = &spec.config.targets;
+    if t.is_empty() {
+        return vec!["claude".into()];
+    }
+    if t.iter().any(|x| x == "all") {
+        return KNOWN.iter().map(|s| s.to_string()).collect();
+    }
+    let mut out = Vec::new();
+    for x in t {
+        if !out.contains(x) {
+            out.push(x.clone());
+        }
+    }
+    out
+}
+
+/// The aspc events init wires: `config.hooks`, or every `on` block's event
+/// plus `pre_tool`, where the built-in guard runs.
+pub fn wired_events(spec: &Spec) -> Vec<String> {
+    let mut evs: Vec<String> = if spec.config.hooks.is_empty() {
+        let mut e: Vec<String> = spec.hooks.iter().map(|h| h.event.clone()).collect();
+        e.push("pre_tool".into());
+        e
+    } else {
+        spec.config.hooks.clone()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    evs.retain(|e| seen.insert(e.clone()));
+    evs
+}
+
+/// What each tool's hooks run: `(tool's event, matcher, aspc event)`. After a
+/// tool call aspc gets `post_tool` and tells reads from writes itself, since
+/// the tools name their file tools differently.
+fn plan(events: &[String]) -> Vec<(&'static str, Option<&'static str>, &'static str)> {
+    let has = |e: &str| events.iter().any(|x| x == e);
+    let mut out = Vec::new();
+    if has("pre_tool") {
+        out.push(("PreToolUse", Some("*"), "pre_tool"));
+    }
+    if has("write") || has("read") {
+        out.push(("PostToolUse", Some("*"), "post_tool"));
+    }
+    if has("turn_end") {
+        out.push(("Stop", None, "turn_end"));
+    }
+    out
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `.aspc/hook.sh <format> <event>`: one place that knows the spec path.
+fn hook_script(spec_rel: &str) -> String {
+    format!(
+        "#!/bin/sh\n# {MARK}\n# Usage: .aspc/hook.sh <format> <event>. Runs aspc's hook from the project root.\ncd \"$(dirname \"$0\")/..\" || exit 2\nexec aspc --spec {} hook --root . --format \"$1\" --exec-run \"$2\"\n",
+        shell_quote(spec_rel)
+    )
+}
+
+/// The command a tool runs. Hooks run where the agent works, so the script is
+/// found from the git root (`prefix` is the project's folder inside the repo).
+fn launcher(prefix: Option<&str>, format: &str, event: &str) -> String {
+    match prefix {
+        Some(p) => format!("sh \"$(git rev-parse --show-toplevel)/{p}.aspc/hook.sh\" {format} {event}"),
+        None => format!("sh .aspc/hook.sh {format} {event}"),
+    }
+}
+
+fn is_aspc_command(c: &str) -> bool {
+    c.contains(".aspc/hook.sh") || (c.starts_with("aspc ") && c.contains(" hook "))
+}
+
+fn is_aspc_group(entry: &Value) -> bool {
+    entry
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hs| hs.iter().any(|h| h.get("command").and_then(Value::as_str).is_some_and(is_aspc_command)))
+}
+
+fn read_json(path: &Path, shown: &str) -> Result<Value, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) if raw.trim().is_empty() => Ok(Value::Null),
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("{shown} is not valid JSON ({e}); fix it first, init won't overwrite it")),
+        Err(_) => Ok(Value::Null),
+    }
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())? + "\n";
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
+fn as_object(v: Value, shown: &str) -> Result<Map<String, Value>, String> {
+    match v {
+        Value::Object(m) => Ok(m),
+        Value::Null => Ok(Map::new()),
+        _ => Err(format!("{shown} must be a JSON object")),
+    }
+}
+
+/// Replaces aspc's groups in a Claude-style `event -> [groups]` map, keeping
+/// every other group.
+fn merge_event_map(
+    existing: Option<Value>,
+    groups: &[(&str, Value)],
+    shown: &str,
+) -> Result<Value, String> {
+    let mut map = as_object(existing.unwrap_or(Value::Null), shown)?;
+    for list in map.values_mut() {
+        if let Some(arr) = list.as_array_mut() {
+            arr.retain(|g| !is_aspc_group(g));
+        }
+    }
+    for (event, group) in groups {
+        map.entry(event.to_string())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("`{event}` in {shown} must be an array"))?
+            .push(group.clone());
+    }
+    map.retain(|_, v| v.as_array().is_none_or(|a| !a.is_empty()));
+    Ok(Value::Object(map))
+}
+
+fn group(matcher: Option<&str>, command: String) -> Value {
+    let mut g = json!({ "hooks": [{ "type": "command", "command": command, "timeout": 120 }] });
+    if let Some(m) = matcher {
+        g["matcher"] = json!(m);
+    }
+    g
+}
+
+/// Codex: `.codex/hooks.json`, `{"hooks": {event: [groups]}}`.
+pub fn merge_codex(existing: Value, events: &[String], prefix: Option<&str>) -> Result<Value, String> {
+    let shown = ".codex/hooks.json";
+    let mut root = as_object(existing, shown)?;
+    let groups: Vec<(&str, Value)> = plan(events)
+        .into_iter()
+        .map(|(ev, m, aspc_ev)| (ev, group(m, launcher(prefix, "codex", aspc_ev))))
+        .collect();
+    let hooks = merge_event_map(root.remove("hooks"), &groups, shown)?;
+    root.insert("hooks".into(), hooks);
+    Ok(Value::Object(root))
+}
+
+/// Z Code: `.zcode/config.json`, `{"hooks": {"enabled": true, "events": {...}}}`.
+pub fn merge_zcode(existing: Value, events: &[String], prefix: Option<&str>) -> Result<Value, String> {
+    let shown = ".zcode/config.json";
+    let mut root = as_object(existing, shown)?;
+    let mut hooks = as_object(root.remove("hooks").unwrap_or(Value::Null), shown)?;
+    let groups: Vec<(&str, Value)> = plan(events)
+        .into_iter()
+        .map(|(ev, m, aspc_ev)| (ev, group(m, launcher(prefix, "zcode", aspc_ev))))
+        .collect();
+    let evmap = merge_event_map(hooks.remove("events"), &groups, shown)?;
+    hooks.insert("enabled".into(), json!(true));
+    hooks.insert("events".into(), evmap);
+    root.insert("hooks".into(), Value::Object(hooks));
+    Ok(Value::Object(root))
+}
+
+/// Antigravity: `.agents/hooks.json`, `{"aspc": {event: [groups]}}`; other
+/// named hooks are kept.
+pub fn merge_antigravity(existing: Value, events: &[String], prefix: Option<&str>) -> Result<Value, String> {
+    let shown = ".agents/hooks.json";
+    let mut root = as_object(existing, shown)?;
+    let mut ours = Map::new();
+    for (ev, m, aspc_ev) in plan(events) {
+        // Stop takes its handlers directly; tool events take matcher groups.
+        let cmd = launcher(prefix, "antigravity", aspc_ev);
+        let entry = if m.is_some() {
+            json!([group(m, cmd)])
+        } else {
+            json!([{ "type": "command", "command": cmd, "timeout": 120 }])
+        };
+        ours.insert(ev.to_string(), entry);
+    }
+    if ours.is_empty() {
+        root.remove("aspc");
+    } else {
+        root.insert("aspc".into(), Value::Object(ours));
+    }
+    Ok(Value::Object(root))
+}
+
+/// Cline: one script per hook in `.clinerules/hooks/`, named after the hook.
+pub fn cline_scripts(events: &[String]) -> Vec<(&'static str, String)> {
+    plan(events)
+        .into_iter()
+        .map(|(ev, _, aspc_ev)| {
+            let name = if ev == "Stop" { "TaskComplete" } else { ev };
+            let body = format!(
+                "#!/bin/sh\n# {MARK}\nexec sh \"$(dirname \"$0\")/../../.aspc/hook.sh\" cline {aspc_ev}\n"
+            );
+            (name, body)
+        })
+        .collect()
+}
+
+/// OpenCode: a plugin in `.opencode/plugins/aspc.js` that sends each tool
+/// call to aspc and acts on its reply.
+pub fn opencode_plugin(events: &[String]) -> String {
+    let wired: Vec<&str> = plan(events).into_iter().map(|(_, _, e)| e).collect();
+    let list = wired.iter().map(|e| format!("\"{e}\"")).collect::<Vec<_>>().join(", ");
+    format!(
+        r#"// {MARK}
+// Runs aspc's hooks in OpenCode: checks before a tool runs, feedback after it,
+// and one more pass for the agent when a turn ends with rule breaks.
+import {{ spawnSync }} from "node:child_process";
+import {{ fileURLToPath }} from "node:url";
+import path from "node:path";
+
+const HOOK = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", ".aspc", "hook.sh");
+const EVENTS = new Set([{list}]);
+
+function aspc(event, payload) {{
+  const r = spawnSync("sh", [HOOK, "opencode", event], {{ input: JSON.stringify(payload), encoding: "utf8" }});
+  // aspc not found, or a spec that doesn't load, blocks rather than letting everything through.
+  if (r.error) throw new Error(`aspc could not run: ${{r.error.message}}`);
+  if (r.status !== 0) throw new Error(`aspc: ${{(r.stderr || r.stdout || "").trim()}}`);
+  const out = (r.stdout || "").trim();
+  return out ? JSON.parse(out) : {{}};
+}}
+
+function call(tool, args = {{}}) {{
+  return {{ tool, cmd: args.command, path: args.filePath ?? args.path, file: args.content ?? args.newString }};
+}}
+
+export const Aspc = async ({{ client }}) => {{
+  const continued = new Set();
+  return {{
+    "tool.execute.before": async (input, output) => {{
+      if (!EVENTS.has("pre_tool")) return;
+      const r = aspc("pre_tool", call(input.tool, output.args));
+      if (r.block) throw new Error(r.block);
+    }},
+    "tool.execute.after": async (input, output) => {{
+      if (!EVENTS.has("post_tool")) return;
+      const r = aspc("post_tool", call(input.tool, input.args ?? output.args));
+      const note = [r.block, r.context].filter(Boolean).join("\n\n");
+      if (note) output.output = `${{output.output ?? ""}}\n\n${{note}}`;
+    }},
+    event: async ({{ event }}) => {{
+      if (!EVENTS.has("turn_end") || event.type !== "session.idle") return;
+      const id = event.properties?.sessionID;
+      // Never sends the agent back twice in a row.
+      if (continued.has(id)) {{
+        continued.delete(id);
+        return;
+      }}
+      const r = aspc("turn_end", {{ stop_hook_active: false }});
+      if (r.block && id) {{
+        continued.add(id);
+        await client.session.prompt({{ path: {{ id }}, body: {{ parts: [{{ type: "text", text: r.block }}] }} }});
+      }}
+    }},
+  }};
+}};
+"#
+    )
+}
+
+/// Writes a file aspc owns in full, unless the user has their own file there.
+fn write_owned(root: &Path, rel: &str, text: &str, exec: bool, written: &mut Vec<String>) -> Result<(), String> {
+    let path = root.join(rel);
+    if let Ok(cur) = fs::read_to_string(&path) {
+        if !cur.contains(MARK) {
+            eprintln!("warning: {rel} exists and isn't aspc's; init left it alone (add aspc to it by hand)");
+            return Ok(());
+        }
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(&path, text).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if exec {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(perms.mode() | 0o755);
+        fs::set_permissions(&path, perms).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = exec;
+    written.push(rel.to_string());
+    Ok(())
+}
+
+/// Sets up every target other than Claude Code (which `init_repo` does itself).
+/// `prefix` is the project's folder inside its git repo (`Some("")` at the
+/// repo root, `None` outside git).
+pub fn init_targets(spec: &Spec, root: &Path, spec_rel: &str, prefix: Option<&str>) -> Result<Vec<String>, String> {
+    let mut written = Vec::new();
+    let others: Vec<String> = targets(spec).into_iter().filter(|t| t != "claude").collect();
+    if others.is_empty() {
+        return Ok(written);
+    }
+    let events = wired_events(spec);
+    write_owned(root, ".aspc/hook.sh", &hook_script(spec_rel), true, &mut written)?;
+    for t in &others {
+        match t.as_str() {
+            "codex" => {
+                let path = root.join(".codex/hooks.json");
+                let merged = merge_codex(read_json(&path, ".codex/hooks.json")?, &events, prefix)?;
+                write_json(&path, &merged)?;
+                written.push(".codex/hooks.json".into());
+            }
+            "zcode" => {
+                let path = root.join(".zcode/config.json");
+                let merged = merge_zcode(read_json(&path, ".zcode/config.json")?, &events, prefix)?;
+                write_json(&path, &merged)?;
+                written.push(".zcode/config.json".into());
+            }
+            "antigravity" => {
+                let path = root.join(".agents/hooks.json");
+                let merged = merge_antigravity(read_json(&path, ".agents/hooks.json")?, &events, prefix)?;
+                write_json(&path, &merged)?;
+                written.push(".agents/hooks.json".into());
+            }
+            "cline" => {
+                for (name, body) in cline_scripts(&events) {
+                    write_owned(root, &format!(".clinerules/hooks/{name}"), &body, true, &mut written)?;
+                }
+            }
+            "opencode" => {
+                write_owned(root, ".opencode/plugins/aspc.js", &opencode_plugin(&events), false, &mut written)?;
+            }
+            other => return Err(format!("unknown target `{other}`")),
+        }
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn codex_keeps_other_hooks_and_replaces_its_own() {
+        let existing = json!({
+            "description": "mine",
+            "hooks": { "PreToolUse": [
+                { "matcher": "Bash", "hooks": [{ "type": "command", "command": "./lint.sh" }] },
+                { "matcher": "*", "hooks": [{ "type": "command", "command": "sh .aspc/hook.sh codex pre_tool" }] }
+            ] }
+        });
+        let v = merge_codex(existing, &evs(&["pre_tool", "write", "turn_end"]), Some("")).unwrap();
+        let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "./lint.sh");
+        assert_eq!(
+            pre[1]["hooks"][0]["command"],
+            "sh \"$(git rev-parse --show-toplevel)/.aspc/hook.sh\" codex pre_tool"
+        );
+        assert!(v["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap().ends_with("codex post_tool"));
+        assert!(v["hooks"]["Stop"][0].get("matcher").is_none());
+        assert_eq!(v["description"], "mine");
+    }
+
+    #[test]
+    fn zcode_and_antigravity_shapes() {
+        let z = merge_zcode(Value::Null, &evs(&["pre_tool"]), None).unwrap();
+        assert_eq!(z["hooks"]["enabled"], true);
+        assert_eq!(z["hooks"]["events"]["PreToolUse"][0]["matcher"], "*");
+        let a = merge_antigravity(json!({"lint": {}}), &evs(&["pre_tool", "turn_end"]), Some("app/")).unwrap();
+        assert!(a.get("lint").is_some());
+        assert_eq!(a["aspc"]["Stop"][0]["type"], "command");
+        assert!(a["aspc"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("/app/.aspc/hook.sh\" antigravity pre_tool"));
+    }
+
+    #[test]
+    fn cline_and_opencode_only_wire_used_events() {
+        let names: Vec<&str> = cline_scripts(&evs(&["pre_tool", "turn_end"])).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["PreToolUse", "TaskComplete"]);
+        let js = opencode_plugin(&evs(&["pre_tool", "write"]));
+        assert!(js.contains("new Set([\"pre_tool\", \"post_tool\"])"));
+    }
+}

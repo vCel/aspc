@@ -1,4 +1,4 @@
-# The aspc language (v0.12)
+# The aspc language (v0.13)
 
 aspc reads one spec file, `repo.aspc`, and turns it into three things:
 
@@ -6,7 +6,9 @@ aspc reads one spec file, `repo.aspc`, and turns it into three things:
   agent hooks run against your code.
 - **Agent context**: the layer rules and guides, written into a block in
   `AGENTS.md` (and linked from `CLAUDE.md`).
-- **Harness settings**: permissions and hooks in `.claude/settings.json`.
+- **Harness settings**: permissions and hooks in `.claude/settings.json`,
+  and hooks for Codex, Z Code, Cline, Antigravity and OpenCode when
+  `targets:` names them (section 9).
 
 The agent never needs to read `repo.aspc`. It reads the compiled block in
 `AGENTS.md`, and can run `aspc explain <keyword>` for a short entry on any
@@ -56,8 +58,8 @@ Top-level statements: `config:`, `cmds:`, `use`, `load`, `guide:`, `layer`,
 
 ## 2. config
 
-Settings for the agent harness. Written into `.claude/settings.json` by
-`aspc init`.
+Settings for the agent harness. Written into `.claude/settings.json` (and the
+other tools' hook settings) by `aspc init`.
 
 ```aspc
 config:
@@ -71,6 +73,7 @@ config:
   missing_agent: self
   skills: release-notes
   missing_skill: warn
+  targets: claude, codex
 ```
 
 | Key | Meaning |
@@ -83,6 +86,7 @@ config:
 | `missing_agent` | What `agent.x` does when the agent isn't available: `self` (the agent does it itself, default), `warn` (skip with a warning) or `error` (block). |
 | `skills` | Skills that count as available even without a `SKILL.md`. |
 | `missing_skill` | Same as `missing_agent`, for `skill.x`. |
+| `targets` | Coding tools `aspc init` sets up hooks for: `claude`, `codex`, `zcode`, `cline`, `antigravity`, `opencode`, or `all`. Default: `claude`. See [Coding tools](#coding-tools). |
 
 Unknown keys are an error. `max_turns` is accepted but ignored (removed in 0.3.1).
 
@@ -385,6 +389,45 @@ A one-line form also works: `on pre_tool if tool = Bash and "rm -rf" in cmd: den
 Hooks only do what you write. To check edited files after a write, use
 `check_fail`, `check` or `load` (below).
 
+### Coding tools
+
+The same `on` blocks run in other coding tools. `targets:` in `config` picks
+the tools, and `aspc init` writes each one's hook settings:
+
+```aspc
+config:
+  targets: claude, codex, zcode, cline, antigravity, opencode
+```
+
+| Tool | `init` writes | `pre_tool` | `write` / `read` | `turn_end` |
+|---|---|---|---|---|
+| Claude Code | `.claude/settings.json` | deny or ask | feedback after the edit | stops the turn once |
+| Codex | `.codex/hooks.json` | deny (an ask becomes a deny that says a human must approve) | feedback after the edit | stops the turn once |
+| Z Code | `.zcode/config.json` | deny or ask | feedback after the edit | stops the turn once |
+| Cline | `.clinerules/hooks/PreToolUse`, `PostToolUse`, `TaskComplete` | cancels the tool call (an ask cancels with a note) | feedback in the context | feedback in the context; can't stop the task |
+| Antigravity | `.agents/hooks.json` (under the `aspc` key) | deny or ask | feedback added to the tool's result | continues the turn once |
+| OpenCode | `.opencode/plugins/aspc.js` | blocks the tool call (an ask blocks with a note) | feedback added to the tool's output | sends the agent back once |
+
+Notes:
+
+- Each tool's names for its shell, read, write and edit tools are mapped to
+  Claude Code's (`Bash`, `Read`, `Write`, `Edit`), so `tool = Bash` and
+  rules like `deny: "Bash(rm -rf:*)"` or `Edit(**/*.aspc)` mean the same in
+  every tool.
+- A Codex patch can change several files. Every one of them is checked, and
+  the patch is denied if any is protected.
+- Every tool's hook calls `.aspc/hook.sh <tool> <event>`, which runs
+  `aspc hook` from the project root. The settings files find it from the git
+  root, so hooks work from any folder.
+- Codex and Z Code run project hooks only once you trust them (`/hooks` in
+  Codex). Cline runs them once hooks are turned on in its settings.
+- Hooks need a shell (`sh`), so Cline's Windows (PowerShell) hooks aren't
+  written.
+- Payloads and replies follow each tool's hook docs (December 2026) and are
+  covered by tests, but haven't been run inside each tool yet.
+- Tools without hooks still get the `AGENTS.md` block, `aspc mcp`, the
+  pre-commit hook and `aspc diff` in CI.
+
 ## 10. Conditions
 
 ```text
@@ -515,9 +558,12 @@ Any `repo.aspc` below the root is loaded too.
 These apply without any spec lines:
 
 - The `pre_tool` hook blocks agent edits to `*.aspc` files, `.aspc/`,
-  `.claude/` and `.git/hooks/`.
+  `.claude/`, `.git/hooks/` and the other tools' hook settings (`.codex/`,
+  `.zcode/`, `zcode.json`, `.clinerules/hooks/`, `.agents/hooks.json`,
+  `.opencode/plugins/`).
 - It asks the user before Bash commands that mention `.aspc`, `.claude/`,
-  `.git/hooks`, `core.hooksPath`, `--no-verify` or `ASPC_ARCHITECT`.
+  `.git/hooks`, `core.hooksPath`, `--no-verify`, `ASPC_ARCHITECT` or one of
+  those settings paths.
 - It asks before an edit that adds an `aspc-allow` comment, and before
   `aspc baseline` without `--prune`.
 - The pre-commit hook blocks commits that change those files.
@@ -535,8 +581,8 @@ Every command takes `--spec <file>` (default `repo.aspc`) and `--root <dir>`
 | `aspc baseline` | Record every current violation in `.aspc/baseline`, so only new ones fail. `--prune` removes entries that are fixed and never adds any. See [Baseline](#19-baseline). |
 | `aspc lock` | Record current `lock` signatures in `.aspc/.lock`. |
 | `aspc compile` | Print the compiled rule block that goes into `AGENTS.md`. |
-| `aspc init` | Write `.claude/settings.json`, the `AGENTS.md` block, the `@AGENTS.md` line in `CLAUDE.md`, the pre-commit hook, and agent and skill stubs. Run it again after changing the spec. |
-| `aspc hook <event>` | Run the `on <event>` blocks for a JSON event on stdin. The hooks `init` writes call this. `--exec-run` runs `run` commands; `--run-timeout` sets their limit in seconds. |
+| `aspc init` | Write the hook settings for each tool in `targets:` (`.claude/settings.json` by default), the `AGENTS.md` block, the `@AGENTS.md` line in `CLAUDE.md` (for Claude Code), the pre-commit hook, and agent and skill stubs. Run it again after changing the spec. |
+| `aspc hook <event>` | Run the `on <event>` blocks for a JSON event on stdin. The hooks `init` writes call this. `--exec-run` runs `run` commands; `--run-timeout` sets their limit in seconds. `--format` picks the reply: `claude`, `codex`, `zcode`, `cline`, `antigravity`, `opencode` or `aspc` (default `auto`, from the payload). The event `post_tool` becomes `write` or `read` by the tool that ran. |
 | `aspc mcp` | Start an MCP server with `aspc_check`, `aspc_rules` and `aspc_explain`, for harnesses without hooks. |
 | `aspc explain [keyword]` | A short entry on one keyword, or the list of keywords. |
 

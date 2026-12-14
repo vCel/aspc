@@ -1081,7 +1081,7 @@ pub struct DiffOpts {
     pub base: String,
     /// Judge the PR by the spec and lockfile in the working tree instead of the base's.
     pub spec_from_head: bool,
-    /// Don't report changes to `*.aspc`, `.aspc/`, `.claude/` or `.git/hooks/`.
+    /// Don't report changes to `*.aspc`, `.aspc/`, `.claude/`, other tools' hook settings or `.git/hooks/`.
     pub allow_spec_change: bool,
     /// Don't report new `aspc-allow` exceptions.
     pub allow_exceptions: bool,

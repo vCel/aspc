@@ -1,3 +1,47 @@
+# aspc 0.13.0
+
+aspc's hooks now work in Codex, Z Code, Cline, Antigravity and OpenCode, not
+only Claude Code.
+
+## Added
+- `targets:` in `config`: `claude`, `codex`, `zcode`, `cline`, `antigravity`,
+  `opencode` or `all` (default `claude`). `aspc init` writes each tool's hook
+  settings: `.codex/hooks.json`, `.zcode/config.json`,
+  `.clinerules/hooks/*`, `.agents/hooks.json` and `.opencode/plugins/aspc.js`,
+  keeping hooks that aren't aspc's.
+- `.aspc/hook.sh <tool> <event>`: the one script every tool's hook calls. It
+  runs `aspc hook` from the project root.
+- `aspc hook` reads each tool's payload (Codex and Z Code share Claude Code's;
+  Cline's `hookName`; Antigravity's `hookEventName` and `toolCall`) and replies
+  in its format with `--format codex|zcode|cline|antigravity|opencode`.
+- Tool names are mapped to Claude Code's (`execute_command`, `run_command`,
+  `bash` become `Bash`; `write_to_file`, `write_file`, `write` become `Write`;
+  `replace_in_file`, `edit_file`, `apply_patch`, `edit` become `Edit`), so one
+  spec's rules mean the same in every tool.
+- The event `post_tool` becomes `write` or `read` by the tool that ran, for
+  tools with one hook after every tool call.
+
+## Changed
+- A Codex patch that changes several files is checked file by file, and is
+  denied if any of them is protected.
+- Where a tool can't ask the user from a hook (Codex, Cline, OpenCode), an ask
+  becomes a deny that says a human must approve.
+- The other tools' hook settings are protected like `.claude/`: agents can't
+  edit them, Bash commands that mention them ask first, and the pre-commit
+  hook blocks commits that change them. The pre-commit check now also matches
+  these paths in a subfolder.
+- `CLAUDE.md` gets the `@AGENTS.md` line only when Claude Code is a target.
+
+## Docs
+- docs/GETTING_STARTED.md: install, a first spec, `aspc init` for each tool,
+  turning hooks on in each tool, what runs automatically, and the CI gate.
+
+## Not yet
+- These tools' payloads and replies follow their hook docs and are covered by
+  tests, but haven't been run inside each tool yet.
+- Cline's `TaskComplete` can't stop the task, so aspc's feedback goes into the
+  context there; pre-commit and CI still catch what's left.
+
 # aspc 0.12.1
 
 Fixes for three problems found while writing docs/EXAMPLES.md.
