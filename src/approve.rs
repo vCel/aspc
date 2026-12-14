@@ -6,7 +6,7 @@
 
 use crate::hook::HookEvent;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,34 +54,66 @@ fn valid_code(code: &str) -> bool {
     code.len() == 8 && code.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Opens the approvals file and holds an exclusive lock on it, so two hook
-/// calls (or a hook and `aspc approve`) never read and rewrite it at once.
-/// The lock is released when the file is dropped.
-fn open_locked(root: &Path, create: bool) -> std::io::Result<File> {
-    let f = OpenOptions::new().read(true).write(true).create(create).truncate(false).open(file(root))?;
-    f.lock()?;
-    Ok(f)
+/// Holds an exclusive lock on `.aspc/approvals.lock`, so two hook calls (or a
+/// hook and `aspc approve`) never read and rewrite the approvals at once. The
+/// lock is a file of its own because the approvals file is replaced whole on
+/// every write. It is released when this is dropped.
+struct Locked {
+    _lock: File,
+    path: PathBuf,
 }
 
-/// Replaces the whole content of the locked file.
-fn rewrite(f: &mut File, text: &str) -> std::io::Result<()> {
-    f.set_len(0)?;
-    f.seek(SeekFrom::Start(0))?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()
+impl Locked {
+    fn read(&self) -> std::io::Result<String> {
+        match std::fs::read_to_string(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            r => r,
+        }
+    }
+
+    /// Writes a temporary file, syncs it and renames it over the old one, so
+    /// a crash leaves either the old approvals or the new ones, never half.
+    fn rewrite(&self, text: &str) -> std::io::Result<()> {
+        let tmp = self.path.with_file_name(format!("approvals.{}.tmp", std::process::id()));
+        let written = (|| {
+            let mut f = File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &self.path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// With `create` false there must already be an approvals file.
+fn open_locked(root: &Path, create: bool) -> std::io::Result<Locked> {
+    let path = file(root);
+    if !create && !path.is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".aspc").join("approvals.lock"))?;
+    lock.lock()?;
+    Ok(Locked { _lock: lock, path })
 }
 
 /// Uses up a fresh approval for `code`, if there is one. Expired entries are
 /// dropped on the way. Returns true only once the approval is spent: if the
 /// file can't be locked or rewritten, nothing is allowed.
 pub fn take(root: &Path, code: &str) -> bool {
-    let Ok(mut f) = open_locked(root, false) else {
+    let Ok(f) = open_locked(root, false) else {
         return false;
     };
-    let mut text = String::new();
-    if f.read_to_string(&mut text).is_err() {
+    let Ok(text) = f.read() else {
         return false;
-    }
+    };
     let t = now();
     let mut found = false;
     let mut keep = Vec::new();
@@ -103,7 +135,7 @@ pub fn take(root: &Path, code: &str) -> bool {
     if rest == text {
         return found;
     }
-    rewrite(&mut f, &rest).is_ok() && found
+    f.rewrite(&rest).is_ok() && found
 }
 
 /// Records the user's approval of `code` (from `aspc approve`).
@@ -115,14 +147,13 @@ pub fn add(root: &Path, code: &str) -> Result<(), String> {
     let dir = root.join(".aspc");
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let path = file(root);
-    let mut f = open_locked(root, true).map_err(|e| format!("can't open {}: {e}", path.display()))?;
-    let mut text = String::new();
-    f.read_to_string(&mut text).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let f = open_locked(root, true).map_err(|e| format!("can't lock {}: {e}", path.display()))?;
+    let mut text = f.read().map_err(|e| format!("can't read {}: {e}", path.display()))?;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     text.push_str(&format!("{code} {}\n", now()));
-    rewrite(&mut f, &text).map_err(|e| format!("can't write {}: {e}", path.display()))
+    f.rewrite(&text).map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
 /// The project root for `aspc approve` run anywhere inside it: the nearest

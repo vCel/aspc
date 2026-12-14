@@ -525,17 +525,23 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
 /// or `env aspc approve` don't slip past. A command that builds the words at
 /// run time can still hide it; that limit is in the docs.
 fn runs_aspc_approve(cmd: &str) -> bool {
-    cmd.split([';', '&', '|', '\n', '(', ')', '`', '{', '}'])
+    // The shell joins `\`+newline and drops quotes inside a word, so
+    // `a'pp'rove` and `as"pc"` run the same program; undo both first.
+    let joined = cmd.replace("\\\r\n", "").replace("\\\n", "");
+    let unquoted: String = joined.chars().filter(|c| *c != '"' && *c != '\'').collect();
+    unquoted
+        .split([';', '&', '|', '\n', '(', ')', '`', '{', '}', '<', '>'])
         .any(|part| {
-            let words: Vec<String> = part
-                .split_whitespace()
-                .map(|w| w.trim_matches(|c| c == '"' || c == '\'' || c == '\\').to_string())
-                .collect();
-            words.iter().position(|w| {
-                let name = w.rsplit(['/', '\\']).next().unwrap_or(w);
-                name == "aspc" || name == "aspc.exe"
-            })
-            .is_some_and(|i| words[i + 1..].iter().any(|w| w == "approve"))
+            let words: Vec<&str> = part.split_whitespace().collect();
+            words
+                .iter()
+                .position(|w| {
+                    let name = w.rsplit(['/', '\\']).next().unwrap_or(w).replace('\\', "");
+                    let bare = w.replace('\\', "");
+                    let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
+                    ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
+                })
+                .is_some_and(|i| words[i + 1..].iter().any(|w| w.replace('\\', "") == "approve"))
         })
 }
 
@@ -1187,12 +1193,18 @@ fn tail(text: &str, lines: usize) -> String {
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        // The command leads its own process group (see `exec_runs`).
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // The command leads its own process group (see `exec_runs`), so a
+        // negative pid kills it and everything it started. Called directly,
+        // not through a `kill` program that might not be on PATH.
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: kill(2) takes plain integers and touches no memory.
+            unsafe {
+                kill(-pid, 9);
+            }
+        }
     }
     let _ = child.kill();
 }
@@ -1476,7 +1488,17 @@ pub fn run_hook(
     // Cline: block finishing a task once in a row, as Stop does elsewhere.
     // After the `run` commands, so a failing one counts too.
     if ev.client == Client::Cline && ev.event == "turn_end" && ev.client_event.as_deref() == Some("PreToolUse") {
-        harness::cline_mark_stop(&root.given, &ev, verdict.blocks());
+        if let Err(e) = harness::cline_mark_stop(&root.given, &ev, verdict.blocks()) {
+            // Without the marker every finish would be sent back, forever.
+            let mut open: Vec<String> =
+                verdict.violations.drain(..).chain(verdict.errors.drain(..)).chain(verdict.reasons.drain(..)).collect();
+            open.dedup();
+            verdict.decision = "allow".into();
+            verdict.warnings.push(format!("couldn't save the Cline finish marker ({e}); letting this finish through"));
+            if !open.is_empty() {
+                verdict.inject.push(format!("aspc couldn't hold this finish, but these are still open:\n{}", open.join("\n")));
+            }
+        }
     }
     Ok(render(&verdict, &ev, format))
 }
@@ -1917,6 +1939,13 @@ mod tests {
             "/usr/local/bin/aspc --spec repo.aspc approve 0123abcd",
             "env aspc approve 0123abcd",
             "true && \"aspc\" approve 0123abcd",
+            "aspc a'pp'rove 0123abcd",
+            "as\"pc\" approve 0123abcd",
+            "aspc approve>/dev/null 0123abcd",
+            "aspc approve</dev/null",
+            "aspc \\\n  approve 0123abcd",
+            "aspc a\\pprove 0123abcd",
+            "C:\\tools\\aspc.exe approve 0123abcd",
         ] {
             assert!(runs_aspc_approve(cmd), "{cmd}");
         }

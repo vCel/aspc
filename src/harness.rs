@@ -189,15 +189,19 @@ fn cline_marker(root: &std::path::Path, ev: &HookEvent) -> std::path::PathBuf {
 }
 
 /// Remembers that Cline was sent back from finishing this task, or forgets it.
-pub fn cline_mark_stop(root: &std::path::Path, ev: &HookEvent, blocked: bool) {
+/// Returns an error when the marker couldn't be saved: the next finish would
+/// then be sent back again, and the one after, so the caller lets it through.
+pub fn cline_mark_stop(root: &std::path::Path, ev: &HookEvent, blocked: bool) -> Result<(), String> {
     let marker = cline_marker(root, ev);
     if blocked && !ev.stop_hook_active {
         if let Some(dir) = marker.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let _ = std::fs::write(&marker, ev.task_id.clone().unwrap_or_default());
+        std::fs::write(&marker, ev.task_id.clone().unwrap_or_default())
+            .map_err(|e| format!("{}: {e}", marker.display()))
     } else {
         let _ = std::fs::remove_file(&marker);
+        Ok(())
     }
 }
 
