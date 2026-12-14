@@ -514,7 +514,11 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
                 ".opencode/plugins",
                 "opencode.json",
             ];
-            if let Some(hit) = WATCH.iter().find(|w| cmd.contains(*w)) {
+            if runs_aspc(cmd, "init") {
+                // Init rewrites the hooks, the launcher and the tools' own
+                // permission settings, so it is a human's step too.
+                verdict.ask("`aspc init` rewrites hook and permission settings; a human decides that");
+            } else if let Some(hit) = WATCH.iter().find(|w| cmd.contains(*w)) {
                 verdict.ask(format!("command touches aspc's own guard rails (`{hit}`)"));
             } else if cmd.contains("aspc baseline") && !cmd.contains("--prune") {
                 // Recording a baseline accepts every current rule break.
@@ -530,6 +534,12 @@ fn guard(ev: &HookEvent, root: &Path, verdict: &mut HookVerdict) {
 /// or `env aspc approve` don't slip past. A command that builds the words at
 /// run time can still hide it; that limit is in the docs.
 fn runs_aspc_approve(cmd: &str) -> bool {
+    runs_aspc(cmd, "approve")
+}
+
+/// Does this shell command run `aspc ... <sub>`? Same reading as
+/// `runs_aspc_approve`.
+fn runs_aspc(cmd: &str, sub: &str) -> bool {
     // The shell joins `\`+newline and drops quotes inside a word, so
     // `a'pp'rove` and `as"pc"` run the same program; undo both first.
     let joined = cmd.replace("\\\r\n", "").replace("\\\n", "");
@@ -546,7 +556,7 @@ fn runs_aspc_approve(cmd: &str) -> bool {
                     let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
                     ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
                 })
-                .is_some_and(|i| words[i + 1..].iter().any(|w| w.replace('\\', "") == "approve"))
+                .is_some_and(|i| words[i + 1..].iter().any(|w| w.replace('\\', "") == sub))
         })
 }
 
@@ -2005,6 +2015,9 @@ mod tests {
         for cmd in ["aspc check", "echo approve; aspc check", "npm run approve"] {
             assert!(!runs_aspc_approve(cmd), "{cmd}");
         }
+        assert!(runs_aspc("aspc --spec other.aspc init", "init"));
+        assert!(runs_aspc("cd sub && ./bin/aspc init --targets all", "init"));
+        assert!(!runs_aspc("git init && aspc check", "init"));
     }
 
     #[test]
