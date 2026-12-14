@@ -336,7 +336,9 @@ fn agents_may_allow(cfg: &Value, action: &str) -> bool {
 /// rules file. Without a transcript to compare, the answer is no.
 pub fn codex_rules_loaded(root: &Path, transcript: Option<&str>) -> bool {
     let Some(t) = transcript else { return false };
-    let when = |p: &Path| fs::metadata(p).ok().and_then(|m| m.created().or_else(|_| m.modified()).ok());
+    // Creation time only: an old session's transcript keeps changing, so its
+    // modified time says nothing about when the session read the rules.
+    let when = |p: &Path| fs::metadata(p).ok().and_then(|m| m.created().ok());
     let (Some(rules), Some(started)) = (
         fs::metadata(root.join(CODEX_RULES)).ok().and_then(|m| m.modified().ok()),
         when(Path::new(t)),
@@ -344,6 +346,19 @@ pub fn codex_rules_loaded(root: &Path, transcript: Option<&str>) -> bool {
         return false;
     };
     rules < started
+}
+
+/// Is this rules file only comment lines and `prefix_rule` blocks in the exact
+/// shape init writes? Then a block found in it is one Codex runs, not text
+/// inside a string or behind other code.
+fn codex_rules_as_written(text: &str) -> bool {
+    let s = r#""(?:[^"\\\n]|\\.)*""#;
+    let block = format!(
+        r#"\nprefix_rule\(\n    pattern = \[{s}(?:, {s})*\],\n    decision = "(?:prompt|forbidden)",\n    justification = {s},\n\)\n"#
+    );
+    let whole = regex::Regex::new(&format!("^(?:{block})*$")).unwrap();
+    let code: String = text.lines().filter(|l| !l.starts_with('#')).map(|l| format!("{l}\n")).collect();
+    whole.is_match(&code)
 }
 
 /// Will this tool prompt for this ask rule itself, because init copied it
@@ -358,7 +373,7 @@ pub fn covers(root: &Path, tool: &str, rule: &str) -> bool {
     }
     match tool {
         "codex" => codex_block(rule, "ask").is_some_and(|b| {
-            fs::read_to_string(root.join(CODEX_RULES)).is_ok_and(|t| t.contains(&b))
+            fs::read_to_string(root.join(CODEX_RULES)).is_ok_and(|t| codex_rules_as_written(&t) && t.contains(&b))
         }),
         "opencode" => {
             let rel = if root.join("opencode.jsonc").exists() { "opencode.jsonc" } else { "opencode.json" };
@@ -494,11 +509,28 @@ mod tests {
         assert!(covers(&dir, "opencode", &asks[0]));
         // A Codex session is trusted only when it started after the rules.
         assert!(!codex_rules_loaded(&dir, None));
+        let missing = dir.join("missing.jsonl");
+        assert!(!codex_rules_loaded(&dir, missing.to_str()));
         let older = dir.join("old.jsonl");
-        assert!(!codex_rules_loaded(&dir, older.to_str()));
-        std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&older, "").unwrap();
-        assert!(codex_rules_loaded(&dir, older.to_str()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_native(&dir, "MARK", &asks, &[], true, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // An old session that keeps writing its transcript is still old.
+        fs::write(&older, "more\n").unwrap();
+        assert!(!codex_rules_loaded(&dir, older.to_str()));
+        let newer = dir.join("new.jsonl");
+        fs::write(&newer, "").unwrap();
+        // Where the file system keeps no creation time, nothing counts as newer.
+        let has_birth = fs::metadata(&newer).unwrap().created().is_ok();
+        assert_eq!(codex_rules_loaded(&dir, newer.to_str()), has_birth);
+        // The block only counts as written by init, not quoted inside a string.
+        assert!(covers(&dir, "codex", &asks[1]));
+        let block = codex_block(&asks[1], "ask").unwrap();
+        fs::write(dir.join(CODEX_RULES), format!("# MARK\n\"\"\"{block}\"\"\"\n")).unwrap();
+        assert!(!covers(&dir, "codex", &asks[1]));
+        fs::write(dir.join(CODEX_RULES), format!("# MARK\nif False:{block}")).unwrap();
+        assert!(!covers(&dir, "codex", &asks[1]));
         let _ = fs::remove_dir_all(&dir);
     }
 

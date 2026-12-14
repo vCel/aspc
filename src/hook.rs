@@ -543,28 +543,167 @@ fn runs_aspc_approve(cmd: &str) -> bool {
 /// Does this shell command run `aspc ... <sub>`? Same reading as
 /// `runs_aspc_approve`.
 fn runs_aspc(cmd: &str, sub: &str) -> bool {
-    // The shell joins `\`+newline and drops quotes inside a word, so
-    // `a'pp'rove` and `as"pc"` run the same program; undo both first.
+    simple_commands(cmd).iter().any(|words| {
+        words
+            .iter()
+            .position(|w| {
+                let name = w.rsplit(['/', '\\']).next().unwrap_or(w).replace('\\', "");
+                let bare = w.replace('\\', "");
+                let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
+                ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
+            })
+            .is_some_and(|i| words[i + 1..].iter().any(|w| w.replace('\\', "") == sub))
+    })
+}
+
+/// The simple commands in a shell line, each as its words, read the way the
+/// shell reads them: quotes join a word and are dropped (`a'pp'rove`, `'x;y'`),
+/// a separator counts only outside quotes, `$(...)` and backticks are commands
+/// of their own (also inside double quotes), and a redirection (`>/dev/null`,
+/// `2>&1`, `> 'x;y'`) is taken out of the command it sits in. Backslashes are
+/// kept in the word, so a Windows path still names its program.
+fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Q {
+        None,
+        Single,
+        Double,
+    }
+    #[derive(Default)]
+    struct Cur {
+        words: Vec<String>,
+        word: String,
+        in_word: bool,
+        // The next word is a redirection's target.
+        target: bool,
+        quoted: bool,
+        // A lone unquoted `{` or `}` just ended: grouping, so the command ends.
+        brace: bool,
+    }
+    impl Cur {
+        fn end_word(&mut self) {
+            if self.in_word {
+                let w = std::mem::take(&mut self.word);
+                if self.target {
+                    self.target = false;
+                } else if !self.quoted && (w == "{" || w == "}") {
+                    self.brace = true;
+                } else {
+                    self.words.push(w);
+                }
+                self.in_word = false;
+                self.quoted = false;
+            }
+        }
+        fn end_cmd(&mut self, out: &mut Vec<Vec<String>>) {
+            self.end_word();
+            self.brace = false;
+            self.target = false;
+            if !self.words.is_empty() {
+                out.push(std::mem::take(&mut self.words));
+            }
+        }
+    }
     let joined = cmd.replace("\\\r\n", "").replace("\\\n", "");
-    let unquoted: String = joined.chars().filter(|c| *c != '"' && *c != '\'').collect();
-    // A redirection (`>/dev/null`, `2>&1`, `< in`) belongs to the command it
-    // sits in, so take it out instead of splitting there.
-    let redirect = regex::Regex::new(r"[0-9]*(<>|>>|>\||<<<|<<|[<>])&?[ \t]*[^ \t;&|()<>`{}\n]*").unwrap();
-    let unquoted = redirect.replace_all(&unquoted, " ");
-    unquoted
-        .split([';', '&', '|', '\n', '(', ')', '`', '{', '}'])
-        .any(|part| {
-            let words: Vec<&str> = part.split_whitespace().collect();
-            words
-                .iter()
-                .position(|w| {
-                    let name = w.rsplit(['/', '\\']).next().unwrap_or(w).replace('\\', "");
-                    let bare = w.replace('\\', "");
-                    let bare_name = bare.rsplit('/').next().unwrap_or(&bare);
-                    ["aspc", "aspc.exe"].iter().any(|n| name == *n || bare_name == *n)
-                })
-                .is_some_and(|i| words[i + 1..].iter().any(|w| w.replace('\\', "") == sub))
-        })
+    let mut out = Vec::new();
+    let mut cur = Cur::default();
+    let mut q = Q::None;
+    // Commands around an open `$(` or backtick: (state, quote, opened by backtick).
+    let mut outer: Vec<(Cur, Q, bool)> = Vec::new();
+    let mut chars = joined.chars().peekable();
+    while let Some(c) = chars.next() {
+        let open = |cur: &mut Cur, q: Q, tick: bool, outer: &mut Vec<(Cur, Q, bool)>| {
+            outer.push((std::mem::take(cur), q, tick));
+        };
+        match (q, c) {
+            (Q::Single, '\'') => q = Q::None,
+            (Q::Single, _) => cur.word.push(c),
+            (Q::Double, '"') => q = Q::None,
+            (Q::Double, '`') => {
+                open(&mut cur, q, true, &mut outer);
+                q = Q::None;
+            }
+            (Q::Double, '$') if chars.peek() == Some(&'(') => {
+                chars.next();
+                open(&mut cur, q, false, &mut outer);
+                q = Q::None;
+            }
+            (_, '\\') => {
+                cur.in_word = true;
+                cur.word.push(c);
+                if let Some(n) = chars.next() {
+                    cur.word.push(n);
+                }
+            }
+            (Q::Double, _) => cur.word.push(c),
+            (Q::None, '\'') => {
+                q = Q::Single;
+                cur.in_word = true;
+                cur.quoted = true;
+            }
+            (Q::None, '"') => {
+                q = Q::Double;
+                cur.in_word = true;
+                cur.quoted = true;
+            }
+            (Q::None, '$') if chars.peek() == Some(&'(') => {
+                chars.next();
+                open(&mut cur, q, false, &mut outer);
+            }
+            (Q::None, '`') if !outer.last().is_some_and(|o| o.2) => open(&mut cur, q, true, &mut outer),
+            (Q::None, ')' | '`') if !outer.is_empty() && (c == '`') == outer.last().unwrap().2 => {
+                cur.end_cmd(&mut out);
+                let (mut back, bq, _) = outer.pop().unwrap();
+                // The output becomes part of the word the substitution sat in.
+                back.in_word = true;
+                cur = back;
+                q = bq;
+            }
+            (Q::None, ' ' | '\t' | '\r') => cur.end_word(),
+            (Q::None, '<' | '>') => {
+                // `2>`: the number is the descriptor, not a word.
+                if cur.in_word && !cur.target && cur.word.chars().all(|d| d.is_ascii_digit()) {
+                    cur.word.clear();
+                    cur.in_word = false;
+                } else {
+                    cur.end_word();
+                }
+                match (c, chars.peek()) {
+                    ('<', Some('>' | '<')) | ('>', Some('>' | '|')) => {
+                        chars.next();
+                    }
+                    _ => {}
+                }
+                if c == '<' && chars.peek() == Some(&'<') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'(') {
+                    // `<(...)` / `>(...)`: a command, not a file name.
+                    chars.next();
+                    open(&mut cur, q, false, &mut outer);
+                } else {
+                    cur.target = true;
+                }
+            }
+            (Q::None, ';' | '&' | '|' | '\n' | '(' | ')' | '`') => cur.end_cmd(&mut out),
+            (Q::None, _) => {
+                cur.in_word = true;
+                cur.word.push(c);
+            }
+        }
+        // `{ aspc init; }`: a lone brace is grouping, not a word.
+        if std::mem::take(&mut cur.brace) {
+            cur.end_cmd(&mut out);
+        }
+    }
+    cur.end_cmd(&mut out);
+    while let Some((mut back, _, _)) = outer.pop() {
+        back.end_cmd(&mut out);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,7 +2009,12 @@ mod tests {
         let mut fresh: Value = serde_json::from_str(&input).unwrap();
         fresh["transcript_path"] = json!(transcript.to_str().unwrap());
         let (out, _) = run_hook(&s, "pre_tool", &fresh.to_string(), &r, Format::Codex, None).unwrap();
-        assert!(!out.contains("permissionDecision"), "{out}");
+        // Without a creation time on this file system, the fallback stays.
+        if std::fs::metadata(&transcript).unwrap().created().is_ok() {
+            assert!(!out.contains("permissionDecision"), "{out}");
+        } else {
+            assert!(out.contains("aspc approve"), "{out}");
+        }
         let (out, _) = run_hook(&s, "pre_tool", &input, &r, Format::OpenCode, None).unwrap();
         assert!(!out.contains("block"), "{out}");
         // OpenCode may not split a chain, so a chained command still needs a code.
@@ -2135,6 +2279,25 @@ mod tests {
             assert!(runs_aspc(cmd, "init") || runs_aspc(cmd, "approve"), "{cmd}");
         }
         assert!(!runs_aspc("aspc check > init", "init"));
+        // Quotes keep a separator inside one word, redirection target or not.
+        for cmd in [
+            "aspc >'x;y' init",
+            "aspc > \"x|y\" init",
+            "aspc --spec 'a;b' init",
+            "aspc --spec x{y} init",
+            "{ aspc init; }",
+            "echo \"$(aspc init)\"",
+            "echo `aspc init`",
+            "aspc > \"$(pwd)/log\" init",
+            "cat <(aspc init)",
+        ] {
+            assert!(runs_aspc(cmd, "init"), "{cmd}");
+        }
+        assert!(runs_aspc("aspc >'x;y' approve 0123abcd", "approve"));
+        assert!(runs_aspc("aspc 2>'a&b' approve 0123abcd", "approve"));
+        for cmd in ["echo 'aspc; init'", "aspc check; echo init", "aspc check > 'init'", "echo \"aspc\" | grep init"] {
+            assert!(!runs_aspc(cmd, "init"), "{cmd}");
+        }
     }
 
     #[test]

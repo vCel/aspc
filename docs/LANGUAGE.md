@@ -422,9 +422,12 @@ permission settings, and the tool shows its own approval prompt:
   `prompt` for `ask` and `forbidden` for `deny`. Codex rules cover shell
   commands only, and only `Bash(<words>:*)` rules convert exactly. Codex loads
   project rules once you trust the project, at the start of a session, so the
-  hook leaves an ask to Codex only when the session's transcript is newer than
-  the rules file; a session started before `init` (or one that sends no
-  transcript) uses `aspc approve`. Restart Codex after `init`.
+  hook leaves an ask to Codex only when the session's transcript was created
+  after the rules file was written; a session started before `init`, one that
+  sends no transcript, or a file system that keeps no creation time uses
+  `aspc approve`. The rules file must also still be exactly the kind of file
+  `init` writes (comment lines and `prefix_rule` blocks); anything else in it
+  keeps the `aspc approve` fallback. Restart Codex after `init`.
 - **OpenCode:** the `permissions` list in `opencode.json` (or
   `opencode.jsonc` if it's plain JSON), with `shell`, `edit` and `read`
   entries. aspc's entries go last, so they win over a broad `allow` of yours,
