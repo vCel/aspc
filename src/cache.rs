@@ -172,8 +172,10 @@ const OPEN_FLAGS: Option<(i32, i32)> = if cfg!(any(target_os = "linux", target_o
 
 /// Whether [`load`] reads the cache on this target; tests that expect a cache
 /// hit check it first.
-#[cfg(test)]
-const READS: bool = cfg!(not(unix)) || OPEN_FLAGS.is_some();
+#[cfg(all(test, unix))]
+const READS: bool = OPEN_FLAGS.is_some();
+#[cfg(all(test, not(unix)))]
+const READS: bool = true;
 
 /// Checks that `.aspc` and `.aspc/cache` are real directories, not links, and
 /// with `create` makes the ones that are missing. A link in either place could
