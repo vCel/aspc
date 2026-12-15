@@ -224,8 +224,10 @@ the agent doesn't read up front: notes like example 7's FFI guide are added
 only when the agent opens a matching file, and rules are enforced by the
 hooks instead of repeated in prose.
 
-**Binary.** The release build of `aspc` is 10.6 MB, or 9.2 MB stripped, with
-the tree-sitter grammars for TypeScript, JavaScript, Python and Rust built in.
+**Binary.** The release build of `aspc` is 8.6 MB, with the tree-sitter
+grammars for TypeScript, JavaScript, Python and Rust built in. It is built
+with link-time optimization and stripped of debug symbols (see
+`[profile.release]` in Cargo.toml).
 
 ## Docs
 
