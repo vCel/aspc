@@ -5,9 +5,11 @@
   reuses them for files whose contents haven't changed: 12 ms instead of
   154 ms on 3,000 files when nothing or one file changed. The whole cache is
   dropped when the aspc version, the spec, the lockfile, the list of files
-  or a `tsconfig.json`, `jsconfig.json` or `Cargo.toml` changes. The folder
-  ignores itself in git. `--no-cache` checks every file; `diff`, `baseline`,
-  the hooks and MCP never use the cache.
+  or a `tsconfig.json`, `jsconfig.json` or `Cargo.toml` in a checked file's
+  folder or above it changes, even one that git ignores. The folder ignores
+  itself in git. `--no-cache` checks every file; `diff`, `baseline`, the
+  hooks and MCP never use the cache, and the pre-commit hook that `aspc init`
+  writes runs `aspc check --no-cache`.
 - Release builds use link-time optimization, one codegen unit and strip
   debug symbols: the binary goes from 10.8 MB to 8.6 MB and `check` is a
   little faster. A release build takes about twice as long.

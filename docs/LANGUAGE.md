@@ -697,7 +697,7 @@ aspc also follows `NO_COLOR` and `CLICOLOR_FORCE`.
 
 | Command | What it does |
 |---|---|
-| `aspc check` | Check every file against the layer rules. Exit 1 on violations, 2 on a spec error. `--exceptions` also lists breaks that `aspc-allow` comments allow. Files that haven't changed since the last run reuse their results from `.aspc/cache/` (which ignores itself in git); `--no-cache` checks every file again. |
+| `aspc check` | Check every file against the layer rules. Exit 1 on violations, 2 on a spec error. `--exceptions` also lists breaks that `aspc-allow` comments allow. Files that haven't changed since the last run reuse their results from `.aspc/cache/` (which ignores itself in git); `--no-cache` checks every file again. The cache can't see files that git ignores: after adding or deleting an ignored file that an import points at, run `--no-cache` once. The pre-commit hook always runs `--no-cache`. |
 | `aspc diff --base main` | Report only violations that are new since a git ref; for CI. `--spec-from-head` judges with the working tree's spec; `--allow-spec-change` permits changes to the spec files; `--allow-exceptions` permits new `aspc-allow` comments. |
 | `aspc baseline` | Record every current violation in `.aspc/baseline`, so only new ones fail. `--prune` removes entries that are fixed and never adds any. See [Baseline](#19-baseline). |
 | `aspc lock` | Record current `lock` signatures in `.aspc/.lock`. |

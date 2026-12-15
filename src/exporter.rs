@@ -330,7 +330,7 @@ if [ "$ASPC_ARCHITECT" != "1" ]; then
     exit 3
   fi
 fi
-( cd {} && aspc --spec {} check ) || exit 1
+( cd {} && aspc --spec {} check --no-cache ) || exit 1
 {END_SH}
 "#,
             shell_quote(&dir),

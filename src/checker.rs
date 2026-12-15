@@ -288,10 +288,18 @@ pub fn lock_path(root: &Path) -> PathBuf {
 }
 
 pub fn load_lockfile(root: &Path) -> LockState {
-    let Ok(raw) = fs::read_to_string(lock_path(root)) else {
+    parse_lockfile(fs::read(lock_path(root)).ok().as_deref())
+}
+
+/// Parse lockfile bytes (`None` when there is no lockfile).
+fn parse_lockfile(raw: Option<&[u8]>) -> LockState {
+    let Some(raw) = raw else {
         return LockState::Missing;
     };
-    let value: serde_json::Value = match serde_json::from_str(&raw) {
+    let Ok(raw) = std::str::from_utf8(raw) else {
+        return LockState::Invalid("not UTF-8".into());
+    };
+    let value: serde_json::Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => return LockState::Invalid(e.to_string()),
     };
@@ -811,7 +819,12 @@ pub fn run_check_raw(spec: &Spec, root: &Path) -> Result<Vec<Violation>, String>
 }
 
 fn run_check_all(spec: &Spec, root: &Path, cache: bool) -> Result<Vec<Violation>, String> {
-    run_check_inner(spec, root, &load_lockfile(root), None, cache)
+    // One read of the lockfile serves both the check and the cache key, so a
+    // concurrent `aspc lock` can't file old results under the new lock.
+    let lock_raw = fs::read(lock_path(root)).ok();
+    let locks = parse_lockfile(lock_raw.as_deref());
+    let cache_lock = cache.then(|| lock_raw.clone().unwrap_or_default());
+    run_check_inner(spec, root, &locks, None, cache_lock.as_deref())
 }
 
 /// Checks only `only` (root-relative paths). Used by the `write` hook's `load`,
@@ -934,7 +947,7 @@ pub fn run_check_with(
     locks: &LockState,
     only: Option<&HashSet<String>>,
 ) -> Result<Vec<Violation>, String> {
-    run_check_inner(spec, root, locks, only, false)
+    run_check_inner(spec, root, locks, only, None)
 }
 
 /// One file's violations, its `lock` keys, the layers it is in, and what to
@@ -946,9 +959,11 @@ fn run_check_inner(
     root: &Path,
     locks: &LockState,
     only: Option<&HashSet<String>>,
-    use_cache: bool,
+    cache_lock: Option<&[u8]>,
 ) -> Result<Vec<Violation>, String> {
-    let use_cache = use_cache && only.is_none();
+    // `cache_lock` is the lockfile bytes that `locks` was parsed from; `Some`
+    // turns the cache on.
+    let cache_lock = cache_lock.filter(|_| only.is_none());
     let layers = compile_layers(spec)?;
     let resolver = Resolver::new(root);
     let ctx = CheckCtx { layers: &layers, resolver: &resolver, locks };
@@ -994,21 +1009,42 @@ fn run_check_inner(
         })
         .collect();
     // Everything a cached result can depend on beyond its own file.
-    let cache_key = use_cache.then(|| {
+    let cache_key = cache_lock.map(|lock_raw| {
         let spec_text = format!("{spec:?}");
-        let lock_raw = fs::read(lock_path(root)).unwrap_or_default();
         let mut list = String::new();
-        let mut configs = Vec::new();
-        for (path, rel) in &files {
+        let mut dirs = std::collections::BTreeSet::new();
+        for (_, rel) in &files {
             list.push_str(rel);
             list.push('\n');
-            let name = rel.rsplit('/').next().unwrap_or(rel);
-            if matches!(name, "tsconfig.json" | "jsconfig.json" | "Cargo.toml") {
-                configs.extend_from_slice(rel.as_bytes());
-                configs.extend_from_slice(&fs::read(path).unwrap_or_default());
+            let mut dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            loop {
+                if !dirs.insert(dir.to_string()) {
+                    break;
+                }
+                match dir.rsplit_once('/') {
+                    Some((up, _)) => dir = up,
+                    None if dir.is_empty() => break,
+                    None => dir = "",
+                }
             }
         }
-        crate::cache::key([spec_text.as_bytes(), &lock_raw, list.as_bytes(), &configs])
+        // The resolver reads these from disk whether or not git ignores them,
+        // in each file's folder and every folder above it.
+        let mut configs = Vec::new();
+        for dir in &dirs {
+            for name in ["tsconfig.json", "jsconfig.json", "Cargo.toml"] {
+                let rel = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+                configs.extend_from_slice(rel.as_bytes());
+                match fs::read(root.join(&rel)) {
+                    Ok(bytes) => {
+                        configs.push(1);
+                        configs.extend_from_slice(&crate::cache::hash(&bytes).to_le_bytes());
+                    }
+                    Err(_) => configs.push(0),
+                }
+            }
+        }
+        crate::cache::key([spec_text.as_bytes(), lock_raw, list.as_bytes(), &configs])
     });
     let cached = cache_key.map(|k| crate::cache::load(root, k)).unwrap_or_default();
 
@@ -1029,7 +1065,7 @@ fn run_check_inner(
             let Ok(content) = fs::read_to_string(path) else {
                 return (vs, keys, matching, None); // binary or unreadable
             };
-            let hash = use_cache.then(|| crate::cache::hash(content.as_bytes()));
+            let hash = cache_lock.is_some().then(|| crate::cache::hash(content.as_bytes()));
             if let (Some(h), Some(hit)) = (hash, cached.get(rel))
                 && hit.hash == h
             {
@@ -1597,6 +1633,35 @@ mod tests {
         let all = parse_spec("layer all **:\n  !regex Planted -> x\n", "repo.aspc").unwrap();
         fs::write(&path, &planted).unwrap();
         assert!(run_check(&all, &root).unwrap().iter().all(|v| !v.file.starts_with(".aspc/cache")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn check_cache_sees_resolver_configs_that_git_ignores() {
+        let root = tmpdir("cache-ignored-config");
+        let spec = parse_spec(
+            "layer ui src/ui/**:\n  !regex NOPE\nlayer other src/other/**:\n  !regex NOPE\nlayer app src/app/**:\n  uses ui\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        let count = |cache: bool| {
+            if cache { run_check_report(&spec, &root, true).unwrap().violations.len() } else { run_check(&spec, &root).unwrap().len() }
+        };
+        fs::create_dir_all(root.join(".git")).unwrap();
+        write(&root, ".gitignore", "tsconfig.json\n");
+        write(&root, "tsconfig.json", "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/*\"] } } }");
+        write(&root, "src/ui/b.ts", "export const b = 1;\n");
+        write(&root, "src/other/ui/b.ts", "export const b = 1;\n");
+        write(&root, "src/app/a.ts", "import { b } from '@/ui/b';\n");
+        assert!(paths::walk_files(&root).iter().all(|p| !p.ends_with("tsconfig.json")));
+        assert_eq!(count(true), 0);
+        // Pointing `@/*` at a layer `app` may not use is caught on a cached run too.
+        write(&root, "tsconfig.json", "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/other/*\"] } } }");
+        assert_eq!(count(false), 1);
+        assert_eq!(count(true), 1);
+        // So is removing the config.
+        fs::remove_file(root.join("tsconfig.json")).unwrap();
+        assert_eq!(count(true), count(false));
         let _ = fs::remove_dir_all(root);
     }
 
