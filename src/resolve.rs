@@ -478,6 +478,13 @@ mod tests {
         assert_eq!(res("src/features/card.rs", "super::helpers").as_deref(), Some("src/features.rs"));
         assert_eq!(res("src/features/card.rs", "crate::Config").as_deref(), Some("src/lib.rs"));
         assert_eq!(res("src/features/card.rs", "std::fs"), None);
+        // A Cargo.toml the snapshot saw but couldn't read still marks the crate.
+        let mut snap = HashMap::new();
+        snap.insert("Cargo.toml".to_string(), Some(Vec::new()));
+        snap.insert("src/Cargo.toml".to_string(), None);
+        snap.insert("src/features/Cargo.toml".to_string(), None);
+        let r = Resolver::with_snapshot(&root, snap);
+        assert_eq!(r.resolve("src/features/card.rs", "crate::ui::Theme", Family::Rust).as_deref(), Some("src/ui/mod.rs"));
         let _ = fs::remove_dir_all(&root);
     }
 

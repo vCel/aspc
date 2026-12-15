@@ -1035,14 +1035,25 @@ fn run_check_inner(
             for name in crate::resolve::CONFIG_FILES {
                 let rel = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
                 configs.extend_from_slice(rel.as_bytes());
-                let bytes = fs::read(root.join(&rel)).ok();
-                match &bytes {
-                    Some(bytes) => {
+                let path = root.join(&rel);
+                // A file that exists but can't be read still counts as there
+                // (the Rust resolver only needs Cargo.toml to exist); its
+                // contents are then empty.
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => {
                         configs.push(1);
-                        configs.extend_from_slice(&crate::cache::hash(bytes).to_le_bytes());
+                        configs.extend_from_slice(&crate::cache::hash(&bytes).to_le_bytes());
+                        Some(bytes)
                     }
-                    None => configs.push(0),
-                }
+                    Err(_) if path.is_file() => {
+                        configs.push(2);
+                        Some(Vec::new())
+                    }
+                    Err(_) => {
+                        configs.push(0);
+                        None
+                    }
+                };
                 snapshot.insert(rel, bytes);
             }
         }
