@@ -1,11 +1,33 @@
 # Unreleased
 
 ## Added
+- Colour in the terminal for `check`, `diff`, `check --exceptions` and error
+  and note labels. Only when printing to a terminal; `--color auto|always|never`
+  and `NO_COLOR` / `CLICOLOR_FORCE` change that. Hook, MCP and agent output
+  stay plain.
 - `native_asks: off` in `config`: aspc asks itself, with `aspc approve`, even
   in Codex and OpenCode. `init` then copies only `deny` rules into their
   settings. Default `on`.
 
 ## Changed
+- The ask before `aspc baseline` reads the command's words, so global options
+  (`aspc --spec x baseline`, `aspc --color always baseline`) or a `--prune`
+  elsewhere on the line no longer get past it. It, and the guards on
+  `approve` and `init`, also read scripts passed to `sh -c`, `eval`,
+  `cmd /c` or `pwsh -c`, and count only the subcommand itself, so
+  `aspc check --root baseline` no longer asks. Shell comments are skipped,
+  so `# --prune` or a quote in a comment no longer changes what they see.
+  `env -u aspc aspc ...`, `env -S`, `$'...'` quoting and `cmd /c` scripts
+  (where `#` is plain text) are read too. As a backstop, a command whose
+  text reads as `aspc approve`, `init` or `baseline` in a way the reader
+  can't follow (a `python -c` or `node -e` script, a heredoc) asks. Each
+  place is judged on its own, and redirections (`>nul`, `2>&1`,
+  `{fd}>file`) are left out, in `cmd` scripts too. Only aspc as the program
+  (also behind `env`, `sudo`, `xargs`, `timeout`, `nohup` and the like,
+  or after `then`, `do`, `else`, `!` and other shell keywords) is refused,
+  so a script that only prints `aspc approve` is asked about instead. The
+  backstop also finds aspc inside other languages' quoting, such as Ruby's
+  `%x{...}` or Perl's `qq<...>`, and reads `'--prune'` as `--prune`.
 - Rust edition 2024 (was 2021). Building aspc now needs Rust 1.90 or
   newer, set as `rust-version` in `Cargo.toml`.
 - Before handing an ask to Codex's or OpenCode's own prompt, aspc checks that

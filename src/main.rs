@@ -25,6 +25,11 @@ struct Cli {
     #[arg(long, default_value = "repo.aspc")]
     spec: PathBuf,
 
+    /// Colour the output: `auto` (only in a terminal, and not when NO_COLOR is
+    /// set), `always` or `never`
+    #[arg(long, value_enum, default_value_t = ColorWhen::Auto, global = true)]
+    color: ColorWhen,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -124,10 +129,62 @@ enum Commands {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ColorWhen {
+    Auto,
+    Always,
+    Never,
+}
+
+fn set_color(c: ColorWhen) {
+    match c {
+        ColorWhen::Auto => {}
+        ColorWhen::Always => anstream::ColorChoice::Always.write_global(),
+        ColorWhen::Never => anstream::ColorChoice::Never.write_global(),
+    }
+}
+
+/// The last `--color <when>` or `--color=<when>` before a bare `--`, read
+/// before clap parses the arguments. Unknown values are left for clap to
+/// report.
+fn color_arg(args: impl Iterator<Item = std::ffi::OsString>) -> Option<ColorWhen> {
+    // Read the words as the OS gave them: a path that isn't valid Unicode is
+    // still fine for clap, so it must not stop this scan either.
+    let mut found = None;
+    let mut args = args.peekable();
+    while let Some(a) = args.next() {
+        let Some(a) = a.to_str() else { continue };
+        if a == "--" {
+            break;
+        }
+        let value = match a.strip_prefix("--color") {
+            Some("") => args.next().and_then(|v| v.into_string().ok()),
+            Some(rest) => rest.strip_prefix('=').map(String::from),
+            None => None,
+        };
+        if let Some(v) = value.and_then(|v| ColorWhen::from_str(&v, true).ok()) {
+            found = Some(v);
+        }
+    }
+    found
+}
+
 fn print_violations(vs: &[checker::Violation]) {
     for v in vs {
-        println!("{}", v.render());
+        anstream::println!("{}", v.render_styled());
     }
+}
+
+/// `label` in bold red, for the start of an error message.
+fn error_label(label: &str) -> String {
+    let s = anstyle::Style::new().bold().fg_color(Some(anstyle::AnsiColor::Red.into()));
+    format!("{s}{label}{s:#}")
+}
+
+/// `note:` in bold cyan.
+fn note_label() -> String {
+    let s = anstyle::Style::new().bold().fg_color(Some(anstyle::AnsiColor::Cyan.into()));
+    format!("{s}note:{s:#}")
 }
 
 fn load(spec: &Path, root: &Path) -> Result<ast::Spec, ExitCode> {
@@ -138,7 +195,13 @@ fn load(spec: &Path, root: &Path) -> Result<ast::Spec, ExitCode> {
 }
 
 fn main() -> ExitCode {
+    // Set the colour choice before clap reads the arguments, so its own help
+    // and error messages follow `--color` too.
+    if let Some(c) = color_arg(std::env::args_os().skip(1)) {
+        set_color(c);
+    }
     let mut cli = Cli::parse();
+    set_color(cli.color);
     if cli.spec.is_relative()
         && let Ok(cwd) = std::env::current_dir() {
             cli.spec = paths::clean(&cwd.join(&cli.spec));
@@ -158,7 +221,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("aspc: {e}");
+                    anstream::eprintln!("{} {e}", error_label("aspc:"));
                     ExitCode::from(2)
                 }
             }
@@ -188,13 +251,13 @@ fn main() -> ExitCode {
                 Ok(checker::CheckReport { violations: vs, exceptions: ex, fixed }) => {
                     if exceptions {
                         for e in &ex {
-                            println!("{}", e.render_exception());
+                            anstream::println!("{}", e.render_exception_styled());
                         }
                     } else if !ex.is_empty() {
-                        eprintln!("note: {} rule breaks are allowed by `aspc-allow` comments; `aspc check --exceptions` lists them", ex.len());
+                        anstream::eprintln!("{} {} rule breaks are allowed by `aspc-allow` comments; `aspc check --exceptions` lists them", note_label(), ex.len());
                     }
                     if fixed > 0 {
-                        eprintln!("note: {fixed} baseline entries are fixed; run `aspc baseline --prune` to remove them");
+                        anstream::eprintln!("{} {fixed} baseline entries are fixed; run `aspc baseline --prune` to remove them", note_label());
                     }
                     if vs.is_empty() {
                         ExitCode::SUCCESS
@@ -204,7 +267,7 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => {
-                    eprintln!("check error: {e}");
+                    anstream::eprintln!("{} {e}", error_label("check error:"));
                     ExitCode::from(2)
                 }
             }
@@ -228,7 +291,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("baseline error: {e}");
+                    anstream::eprintln!("{} {e}", error_label("baseline error:"));
                     ExitCode::from(2)
                 }
             }
@@ -253,7 +316,7 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
                 Err(e) => {
-                    eprintln!("diff error: {e}");
+                    anstream::eprintln!("{} {e}", error_label("diff error:"));
                     ExitCode::from(2)
                 }
             }
@@ -269,7 +332,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("lock error: {e}");
+                    anstream::eprintln!("{} {e}", error_label("lock error:"));
                     ExitCode::from(2)
                 }
             }
@@ -326,7 +389,7 @@ fn main() -> ExitCode {
         Commands::Mcp { root } => match mcp::serve_stdio(&cli.spec, &root) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("mcp error: {e}");
+                anstream::eprintln!("{} {e}", error_label("mcp error:"));
                 ExitCode::from(2)
             }
         },
@@ -337,7 +400,7 @@ fn main() -> ExitCode {
             };
             let rp = paths::RootPaths::new(&root);
             let Some(spec_rel) = rp.inside(&cli.spec.to_string_lossy()) else {
-                eprintln!("init error: {} is outside --root", cli.spec.display());
+                anstream::eprintln!("{} {} is outside --root", error_label("init error:"), cli.spec.display());
                 return ExitCode::from(2);
             };
             match exporter::init_repo(&spec, &root, &spec_rel) {
@@ -358,7 +421,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("init error: {e}");
+                    anstream::eprintln!("{} {e}", error_label("init error:"));
                     ExitCode::from(2)
                 }
             }

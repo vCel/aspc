@@ -492,8 +492,14 @@ next try of that exact action goes through, once, within 15 minutes. The code
 is tied to the tool, the command, the files, the text the edit writes or
 replaces in each, and the task, so an edit with other content needs its own
 approval. Agents can't approve themselves through their tools: commands that
-run `aspc ... approve` (with any spacing, quoting or options) and `.aspc/approvals` are
-refused, and `.aspc/` can't be edited. A command that builds those words at
+run `aspc ... approve` (with any spacing, quoting or options, also inside a
+script passed to `sh -c`, `eval`, `cmd /c` or `pwsh -c`, or behind `env`, `sudo`,
+`xargs` and the like, or after shell keywords such as `then` and `do`) and
+`.aspc/approvals` are refused, and `.aspc/` can't be
+edited. Only aspc in a command's program position counts, so
+`echo aspc approve` is not refused. A command whose text still reads as
+`aspc approve`, `init` or `baseline` (without `--prune`) anywhere, such as a
+`python -c` script or that `echo`, is asked about, even if it only prints those words. A command that builds those words at
 run time can still hide them, and an agent with full shell access could get
 around this file, so the
 tools' own prompts are the stronger check, and `aspc diff` in CI is the
@@ -681,6 +687,13 @@ These apply without any spec lines:
 
 Every command takes `--spec <file>` (default `repo.aspc`) and `--root <dir>`
 (default `.`).
+
+In a terminal, `check`, `diff` and their errors are in colour: the file and
+line in bold, the layer in magenta, the rule in yellow and the fix in green.
+With the default `--color auto`, piped output is plain text. Hooks, MCP and
+the AGENTS.md block are always plain text.
+`--color never` turns colour off and `--color always` keeps it when piped.
+aspc also follows `NO_COLOR` and `CLICOLOR_FORCE`.
 
 | Command | What it does |
 |---|---|
