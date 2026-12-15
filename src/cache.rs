@@ -65,6 +65,11 @@ pub fn key<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     let mut all = Vec::new();
     all.extend_from_slice(&FORMAT.to_le_bytes());
     all.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    // A build without a grammar fails files that a full build passes, so
+    // results from one build must not be reused by a build with other grammars.
+    for (_, _, have) in crate::syntax::GRAMMARS {
+        all.push(have as u8);
+    }
     for p in parts {
         all.extend_from_slice(&(p.len() as u64).to_le_bytes());
         all.extend_from_slice(p);
