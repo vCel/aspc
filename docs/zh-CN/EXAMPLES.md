@@ -112,7 +112,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|-f)\b/ in cmd: ask
+    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -259,6 +259,7 @@ cmds:
 load secrets from specs/security.aspc
 on turn_end:
   check
+  run test
 ```
 
 `packages/web/repo.aspc`：
@@ -283,6 +284,7 @@ on write:
 
 - **嵌套规范会被自动发现。** 每个包的 glob 相对于它自己的文件夹，它的钩子只对它自己的文件运行。
 - **共享规则只写一次**，并在需要的地方加载。
+- **每轮结束时运行测试：** 在 `check` 之后，`run test` 运行 `pnpm -r test`，并把任何失败告诉智能体。
 - **一次检查覆盖整个仓库：**
 
   ```
@@ -416,7 +418,7 @@ layer native src-tauri/src/**/*.rs:
 
 rule area(p) max 2:
   if p in native: return native
-  elif p in features or p in ui: return frontend
+  elif p in features or p in ui or p in state or p in ipc: return frontend
   else: return other
 
 on pre_tool:
@@ -457,7 +459,7 @@ on turn_end:
   - **`pre_tool`：** `rm -rf dist` 在运行前就被拒绝。在没有计划的情况下创建 `src/features/Checkout.tsx` 会被拒绝，并提示“Use the `grill-me` skill: Agree a plan with the user and save it to docs/plans/current.md”。对现有文件的编辑不会被拖慢。
   - **`read`：** 打开 Rust 文件会把 docs/ffi.md 添加到智能体的上下文中。前端工作永远不会加载它。
   - **`write`：** 有问题的文件会先被阻止，并附上它违反的规则。只有没有违规的 Rust 文件才会继续执行 `run cargo` 和 `ffi-reviewer` 移交。如果没有安装该子智能体，智能体会被告知重新阅读 docs/ffi.md 并自行检查边界。没有违规的前端文件会继续执行 `run test`。
-  - **`turn_end`：** 只要任何地方还有规则被违反，智能体就无法结束，包括通过 Bash 修改的文件。
+  - **`turn_end`：** 如果任何地方还有规则被违反（包括通过 Bash 修改的文件），智能体第一次尝试结束时会被退回去修复。
 - **`rule area(p)`** 只对路径分类一次，`read` 和 `write` 钩子都会使用它。
 - **自测**守护着四条带 id 的规则：如果有人修改了某个模式，导致它什么也匹配不到，规范就会停止加载。
 - **例外始终是有意为之的。** 由于规则带有 id，像 `// aspc-allow raw-element: native file picker` 这样的一条注释就可以放行单次违规，CI 中的 `aspc diff` 会报告它以供审阅。

@@ -765,7 +765,7 @@ O aspc também respeita `NO_COLOR` e `CLICOLOR_FORCE`.
 
 | Comando | O que faz |
 |---|---|
-| `aspc check` | Verifica cada arquivo com base nas regras das camadas. Sai com 1 em caso de violações e 2 em caso de erro na spec. `--exceptions` também lista as violações que comentários `aspc-allow` liberam. |
+| `aspc check` | Verifica cada arquivo com base nas regras das camadas. Sai com 1 em caso de violações e 2 em caso de erro na spec. `--exceptions` também lista as violações que comentários `aspc-allow` liberam. Arquivos que não mudaram desde a última execução reutilizam os resultados de `.aspc/cache/` (que se ignora no git); `--no-cache` verifica todos os arquivos de novo. O cache não enxerga arquivos que o git ignora: depois de adicionar ou apagar um arquivo ignorado para o qual um import aponta, apague `.aspc/cache/` e rode `aspc check` de novo (`--no-cache` deixa os resultados guardados no lugar). O hook de pre-commit sempre roda `--no-cache`. |
 | `aspc diff --base main` | Informa só as violações novas desde uma ref do git; para o CI. `--spec-from-head` julga com a spec da working tree; `--allow-spec-change` permite mudanças nos arquivos de spec; `--allow-exceptions` permite novos comentários `aspc-allow`. |
 | `aspc baseline` | Registra cada violação atual em `.aspc/baseline`, para que só as novas falhem. `--prune` remove as entradas corrigidas e nunca adiciona nenhuma. Veja [Baseline](#19-baseline). |
 | `aspc lock` | Registra as assinaturas `lock` atuais em `.aspc/.lock`. |
@@ -810,8 +810,9 @@ on turn_end:
 
 - **`on write`**: depois de cada edição, o agente recebe as regras violadas
   naquele arquivo, com as correções, e nada quando o arquivo está ok.
-- **`on turn_end`**: o agente não consegue encerrar um turno enquanto algo
-  falhar. Se o repositório já tiver violações, rode `aspc baseline` primeiro,
+- **`on turn_end`**: na primeira vez que o agente tenta encerrar um turno
+  enquanto algo falhar, ele é mandado de volta para corrigir; depois disso só
+  avisa, então não entra em loop. Se o repositório já tiver violações, rode `aspc baseline` primeiro,
   senão elas vão interromper todo turno.
 
 O `aspc init` imprime uma dica quando uma spec com camadas não tem nenhum dos

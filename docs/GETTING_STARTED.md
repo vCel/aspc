@@ -58,7 +58,8 @@ What each part does:
   nothing from other layers, and `features` may import `ui` but not `axios`.
 - **`guide`**: advice the agent reads. It isn't checked.
 - **`on write` / `on turn_end`**: after each edit the agent hears about any
-  rule the file breaks, and it can't end its turn while anything fails.
+  rule the file breaks, and the first time it tries to end its turn while
+  anything fails, it's sent back to fix it.
 
 Run a check to see where the project stands:
 

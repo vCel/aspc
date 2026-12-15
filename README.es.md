@@ -215,7 +215,11 @@ arranque del proceso.
 | 3,000 archivos, 123k líneas | 222 ms | 4.5 ms | 8.1 ms |
 | 10,000 archivos, 410k líneas | 683 ms | 7.5 ms | 15.6 ms |
 
-Los hooks se ejecutan en cada llamada a herramienta y en cada edición, así que se mantienen por debajo
+`aspc check` recuerda los resultados de cada archivo en `.aspc/cache/`, así que una
+ejecución en la que no cambió nada o cambió un solo archivo lee los archivos pero
+solo analiza lo que cambió: con 3,000 archivos tarda 12 ms en lugar de 154 ms, y
+con 10,000 archivos, 30 ms en lugar de 490 ms. La tabla de arriba es con
+`--no-cache`. Los hooks se ejecutan en cada llamada a herramienta y en cada edición, así que se mantienen por debajo
 de los 10 milisegundos en la mayoría de los repositorios. Arrancar el programa tarda unos 2 ms.
 
 **Tamaño de lo que el agente lee siempre.** Las reglas de
@@ -237,7 +241,11 @@ hooks en lugar de repetirse en prosa.
 **Binario.** La compilación release de `aspc` ocupa 8.6 MB, con las gramáticas de
 tree-sitter para TypeScript, JavaScript, Python y Rust incluidas. Se compila con
 optimización en tiempo de enlace y sin símbolos de depuración (consulta
-`[profile.release]` en Cargo.toml).
+`[profile.release]` en Cargo.toml). Cada gramática es una feature de Cargo, así que
+puedes dejar fuera los lenguajes que no uses: solo con TypeScript ocupa 6.7 MB,
+y sin ninguna, 3.7 MB. Un archivo de un lenguaje que se dejó fuera hace fallar
+`check` en lugar de pasar sin comprobarse (consulta
+[docs/es/GETTING_STARTED.md](docs/es/GETTING_STARTED.md)).
 
 <a id="docs"></a>
 ## Documentación

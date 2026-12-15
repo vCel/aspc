@@ -20,6 +20,15 @@ cargo install --git https://github.com/vCel/aspc
 cargo install --path .
 ```
 
+aspc 能解析 TypeScript、JavaScript、Python 和 Rust。要让二进制文件更小，只编译你用到的语言。如果某条规则或 `limit functions` 需要解析一个被去掉的语言的文件，`check`、`diff` 和钩子会在该文件上失败，并告诉你要加哪个 feature，所以只去掉仓库里没有的语言：
+
+```sh
+cargo install --git https://github.com/vCel/aspc --no-default-features --features lang-ts
+# features: lang-ts (TypeScript 和 TSX), lang-js, lang-python, lang-rust
+```
+
+`aspc --version` 会列出它包含的语言。
+
 确认它在你的 `PATH` 中，因为每个钩子都会调用 `aspc`：
 
 ```sh
@@ -54,7 +63,7 @@ on turn_end:
 - **`deny`**：一条权限规则，在每次工具调用前检查。
 - **`layer`**：一组文件及其规则。这里，`ui` 不能从其他层导入任何内容，`features` 可以导入 `ui`，但不能导入 `axios`。
 - **`guide`**：供智能体阅读的建议，不会被检查。
-- **`on write` / `on turn_end`**：每次编辑后，智能体都会得知该文件违反了哪些规则；只要还有检查失败，它就无法结束本轮。
+- **`on write` / `on turn_end`**：每次编辑后，智能体都会得知该文件违反了哪些规则；如果还有检查失败，它第一次尝试结束本轮时会被退回去修复。
 
 运行一次检查，看看项目目前的状况：
 
@@ -104,7 +113,9 @@ updated .git/hooks/pre-commit
 | `.agents/hooks.json` | Antigravity 的钩子（包含 `antigravity` 时）。 |
 | `.opencode/plugins/aspc.js` | 一个 OpenCode 插件（包含 `opencode` 时）。 |
 | `.aspc/hook.sh` | 每款工具的钩子都会调用的脚本。 |
-| `.git/hooks/pre-commit` | 每次提交前运行 `aspc check`。 |
+| `.git/hooks/pre-commit` | 每次提交前运行 `aspc check --no-cache`。 |
+
+`aspc check` 还会保存 `.aspc/cache/`，即自上次运行以来没有变化的文件的结果。这个文件夹会让 git 忽略它自己，可以放心删除；`aspc check --no-cache` 不使用它。缓存看不到 git 忽略的文件，所以如果某个 import 指向的被忽略文件被你添加或删除了，请删除 `.aspc/cache/` 并重新运行 `aspc check`。单独使用 `--no-cache` 会检查所有文件，但保存的结果保持不变，因此下一次普通的 `aspc check` 仍可能复用它们。
 
 每次修改 `repo.aspc` 后，都要重新运行 `aspc init`。不属于 aspc 的钩子设置会被保留。
 

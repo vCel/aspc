@@ -185,7 +185,7 @@ config:
 | 3,000 個檔案，123k 行 | 222 ms | 4.5 ms | 8.1 ms |
 | 10,000 個檔案，410k 行 | 683 ms | 7.5 ms | 15.6 ms |
 
-hook 會在每次工具呼叫與編輯時執行，因此在大多數儲存庫中都維持在個位數毫秒。啟動程式約需 2 ms。
+`aspc check` 會把每個檔案的結果記在 `.aspc/cache/` 中，所以在什麼都沒變或只變了一個檔案時，它會讀取檔案，但只解析有變的部分：3,000 個檔案只要 12 ms 而不是 154 ms，10,000 個檔案只要 30 ms 而不是 490 ms。上表是使用 `--no-cache` 的結果。hook 會在每次工具呼叫與編輯時執行，因此在大多數儲存庫中都維持在個位數毫秒。啟動程式約需 2 ms。
 
 **代理每次都會讀到的內容大小。** 把 [docs/zh-TW/EXAMPLES.md](docs/zh-TW/EXAMPLES.md) 中的規則寫成單純的 AGENTS.md，與 `aspc init` 寫進 AGENTS.md 的區塊相比：
 
@@ -196,7 +196,7 @@ hook 會在每次工具呼叫與編輯時執行，因此在大多數儲存庫中
 
 所以，對小型規格來說，一律會載入的規則大小差不多；對較大的規格則約小 13%。這些是字元數與詞數；沒有實際跑過分詞器（tokenizer），而 token 數會因模型而異。更大的節省在於代理不必一開始就讀的內容：像範例 7 的 FFI 指南這類說明，只有在代理開啟相符的檔案時才會加入，而規則是由 hook 強制執行，不必在文字中一再重複。
 
-**執行檔。** `aspc` 的 release 建置為 8.6 MB，內建 TypeScript、JavaScript、Python 與 Rust 的 tree-sitter 文法。它以連結時最佳化建置，並移除了除錯符號（見 Cargo.toml 中的 `[profile.release]`）。
+**執行檔。** `aspc` 的 release 建置為 8.6 MB，內建 TypeScript、JavaScript、Python 與 Rust 的 tree-sitter 文法。它以連結時最佳化建置，並移除了除錯符號（見 Cargo.toml 中的 `[profile.release]`）。每種文法都是一個 Cargo feature，所以你可以拿掉不用的語言：只保留 TypeScript 時為 6.7 MB，全部拿掉時為 3.7 MB。被拿掉的語言的檔案會讓 `check` 失敗，而不是未經檢查就通過（見 [docs/zh-TW/GETTING_STARTED.md](docs/zh-TW/GETTING_STARTED.md)）。
 
 <a id="docs"></a>
 ## 文件

@@ -741,7 +741,9 @@ on turn_end:
 
 - **`on write`**: after each edit, the agent gets the broken rules for that
   file, with their fixes, and nothing when the file is fine.
-- **`on turn_end`**: the agent can't finish a turn while anything fails. If
+- **`on turn_end`**: the first time the agent tries to finish a turn while
+  anything fails, it's sent back to fix it; after that it only warns, so it
+  can't loop. If
   the repo already has violations, run `aspc baseline` first, or they will
   stop every turn.
 

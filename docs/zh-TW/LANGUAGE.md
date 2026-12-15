@@ -572,7 +572,7 @@ on write:
 
 | 指令 | 用途 |
 |---|---|
-| `aspc check` | 依照層規則檢查每個檔案。有違規時以 1 結束，規格錯誤時以 2 結束。`--exceptions` 也會列出被 `aspc-allow` 註解允許的違規。 |
+| `aspc check` | 依照層規則檢查每個檔案。有違規時以 1 結束，規格錯誤時以 2 結束。`--exceptions` 也會列出被 `aspc-allow` 註解允許的違規。自上次執行以來沒有變更的檔案會重用 `.aspc/cache/` 中的結果（該資料夾會讓 git 忽略它自己）；`--no-cache` 會重新檢查每個檔案。快取看不到 git 忽略的檔案：新增或刪除某個 import 指向的被忽略檔案後，請刪除 `.aspc/cache/` 並重新執行 `aspc check`（`--no-cache` 會保留已保存的結果）。pre-commit hook 一律使用 `--no-cache`。 |
 | `aspc diff --base main` | 只回報自某個 git ref 以來新增的違規；供 CI 使用。`--spec-from-head` 以工作目錄中的規格來判斷；`--allow-spec-change` 允許規格檔案的變更；`--allow-exceptions` 允許新的 `aspc-allow` 註解。 |
 | `aspc baseline` | 把目前所有違規記錄到 `.aspc/baseline`，之後只有新的違規才會失敗。`--prune` 會移除已修正的項目，而且絕不新增任何項目。見[基準線](#19-baseline)。 |
 | `aspc lock` | 把目前的 `lock` 簽章記錄到 `.aspc/.lock`。 |
@@ -614,7 +614,7 @@ on turn_end:
 ```
 
 - **`on write`**：每次編輯後，代理會收到該檔案違反的規則及其修正方式；檔案沒問題時則什麼都不會收到。
-- **`on turn_end`**：只要還有任何失敗，代理就無法結束回合。如果儲存庫中已經有違規，請先執行 `aspc baseline`，否則它們會擋下每個回合。
+- **`on turn_end`**：如果還有任何失敗，代理第一次嘗試結束回合時會被退回去修正；之後只會警告，所以不會陷入迴圈。如果儲存庫中已經有違規，請先執行 `aspc baseline`，否則它們會擋下每個回合。
 
 當一份有層的規格兩個 hook 都沒有時，`aspc init` 會印出提示。請在 CI 中加入 `aspc diff`（見 `examples/github-actions-aspc.yml`）作為最後一道關卡。
 

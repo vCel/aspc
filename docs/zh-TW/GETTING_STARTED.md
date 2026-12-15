@@ -20,6 +20,15 @@ cargo install --git https://github.com/vCel/aspc
 cargo install --path .
 ```
 
+aspc 能解析 TypeScript、JavaScript、Python 與 Rust。若要讓執行檔更小，只建置你用到的語言。如果某條規則或 `limit functions` 需要解析被拿掉的語言的檔案，`check`、`diff` 與 hook 會在該檔案上失敗，並告訴你要加哪個 feature，所以只拿掉儲存庫裡沒有的語言：
+
+```sh
+cargo install --git https://github.com/vCel/aspc --no-default-features --features lang-ts
+# features: lang-ts (TypeScript 與 TSX), lang-js, lang-python, lang-rust
+```
+
+`aspc --version` 會列出它包含的語言。
+
 確認它在你的 `PATH` 中，因為每個 hook 都會呼叫 `aspc`：
 
 ```sh
@@ -54,7 +63,7 @@ on turn_end:
 - **`deny`**：一條權限規則，每次工具呼叫前都會檢查。
 - **`layer`**：一組檔案以及套用於它們的規則。在這裡，`ui` 不能從其他層 import 任何東西，而 `features` 可以 import `ui`，但不能 import `axios`。
 - **`guide`**：給代理閱讀的建議，不會被檢查。
-- **`on write` / `on turn_end`**：每次編輯後，代理都會得知檔案違反了哪些規則；只要還有任何檢查失敗，它就無法結束回合。
+- **`on write` / `on turn_end`**：每次編輯後，代理都會得知檔案違反了哪些規則；如果還有任何檢查失敗，它第一次嘗試結束回合時會被退回去修正。
 
 執行一次檢查，看看專案目前的狀況：
 
@@ -104,7 +113,9 @@ updated .git/hooks/pre-commit
 | `.agents/hooks.json` | Antigravity 的 hook（有 `antigravity` 時）。 |
 | `.opencode/plugins/aspc.js` | 一個 OpenCode 外掛（有 `opencode` 時）。 |
 | `.aspc/hook.sh` | 每個工具的 hook 都會呼叫的腳本。 |
-| `.git/hooks/pre-commit` | 每次 commit 前執行 `aspc check`。 |
+| `.git/hooks/pre-commit` | 每次 commit 前執行 `aspc check --no-cache`。 |
+
+`aspc check` 也會保存 `.aspc/cache/`，也就是自上次執行以來沒有變更的檔案的結果。這個資料夾會讓 git 忽略它自己，可以放心刪除；`aspc check --no-cache` 不會使用它。快取看不到 git 忽略的檔案，所以如果某個 import 指向的被忽略檔案被你新增或刪除了，請刪除 `.aspc/cache/` 並重新執行 `aspc check`。單獨使用 `--no-cache` 會檢查所有檔案，但已保存的結果維持不變，所以下一次一般的 `aspc check` 仍可能重用它們。
 
 每次變更 `repo.aspc` 後，都要再執行一次 `aspc init`。不屬於 aspc 的 hook 設定會保留。
 

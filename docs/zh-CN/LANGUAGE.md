@@ -573,7 +573,7 @@ on write:
 
 | 命令 | 作用 |
 |---|---|
-| `aspc check` | 对照层规则检查每个文件。有违规时退出码为 1，规范出错时为 2。`--exceptions` 还会列出被 `aspc-allow` 注释放行的违规。 |
+| `aspc check` | 对照层规则检查每个文件。有违规时退出码为 1，规范出错时为 2。`--exceptions` 还会列出被 `aspc-allow` 注释放行的违规。自上次运行以来没有变化的文件会复用 `.aspc/cache/` 中的结果（该文件夹会让 git 忽略它自己）；`--no-cache` 会重新检查每个文件。缓存看不到 git 忽略的文件：添加或删除某个 import 指向的被忽略文件后，请删除 `.aspc/cache/` 并重新运行 `aspc check`（`--no-cache` 会保留已保存的结果）。pre-commit 钩子始终使用 `--no-cache`。 |
 | `aspc diff --base main` | 只报告自某个 git 引用以来新增的违规；用于 CI。`--spec-from-head` 使用工作区中的规范进行判断；`--allow-spec-change` 允许修改规范文件；`--allow-exceptions` 允许新增 `aspc-allow` 注释。 |
 | `aspc baseline` | 把当前所有违规记录到 `.aspc/baseline` 中，只有新增的违规才会导致失败。`--prune` 删除已修复的条目，并且从不添加新条目。参见[基线](#19-baseline)。 |
 | `aspc lock` | 把当前的 `lock` 签名记录到 `.aspc/.lock` 中。 |
@@ -615,7 +615,7 @@ on turn_end:
 ```
 
 - **`on write`**：每次编辑后，智能体会收到该文件违反的规则及其修复方法；文件没有问题时则什么也不会收到。
-- **`on turn_end`**：只要有任何失败，智能体就无法结束本轮。如果仓库中已经存在违规，请先运行 `aspc baseline`，否则每一轮都会被拦下。
+- **`on turn_end`**：如果还有任何失败，智能体第一次尝试结束本轮时会被退回去修复；之后只会警告，因此不会陷入循环。如果仓库中已经存在违规，请先运行 `aspc baseline`，否则每一轮都会被拦下。
 
 当带有层的规范两个钩子都没有时，`aspc init` 会打印一条提示。请在 CI 中添加 `aspc diff`（参见 `examples/github-actions-aspc.yml`），作为最后的关卡。
 

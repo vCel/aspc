@@ -127,7 +127,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|-f)\b/ in cmd: ask
+    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -295,6 +295,7 @@ cmds:
 load secrets from specs/security.aspc
 on turn_end:
   check
+  run test
 ```
 
 `packages/web/repo.aspc`:
@@ -320,6 +321,8 @@ on write:
 - **Las specs anidadas se encuentran automáticamente.** Los globs de cada paquete son relativos
   a su propia carpeta, y sus hooks solo se ejecutan para sus propios archivos.
 - **Las reglas compartidas se escriben una vez** y se cargan donde hacen falta.
+- **Las pruebas se ejecutan al final de cada turno:** después de `check`, `run test` ejecuta
+  `pnpm -r test` e informa al agente de cualquier fallo.
 - **Una sola comprobación cubre el repositorio:**
 
   ```
@@ -466,7 +469,7 @@ layer native src-tauri/src/**/*.rs:
 
 rule area(p) max 2:
   if p in native: return native
-  elif p in features or p in ui: return frontend
+  elif p in features or p in ui or p in state or p in ipc: return frontend
   else: return other
 
 on pre_tool:
@@ -519,8 +522,8 @@ on turn_end:
     `ffi-reviewer`. Si ese subagente no está instalado, se le dice al agente que vuelva a leer
     docs/ffi.md y revise la frontera por sí mismo. Un archivo de frontend limpio sigue adelante
     con `run test`.
-  - **`turn_end`:** el agente no puede terminar mientras alguna regla esté incumplida en cualquier parte,
-    incluidos los archivos cambiados mediante Bash.
+  - **`turn_end`:** la primera vez que el agente intenta terminar mientras alguna regla esté incumplida
+    en cualquier parte, incluidos los archivos cambiados mediante Bash, se le devuelve para que lo arregle.
 - **`rule area(p)`** clasifica las rutas una vez, y la usan tanto el hook `read` como el
   `write`.
 - **Los autotests** protegen las cuatro reglas con id: si alguien edita un patrón de modo que

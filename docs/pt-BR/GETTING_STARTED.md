@@ -24,6 +24,19 @@ cargo install --git https://github.com/vCel/aspc
 cargo install --path .
 ```
 
+O aspc analisa TypeScript, JavaScript, Python e Rust. Para deixar o binário
+menor, inclua só as linguagens que você usa. Se uma regra ou `limit functions`
+precisar analisar um arquivo de uma linguagem deixada de fora, `check`, `diff` e
+os hooks falham nesse arquivo e dizem qual feature adicionar, então deixe de fora
+só linguagens que o seu repositório não tem:
+
+```sh
+cargo install --git https://github.com/vCel/aspc --no-default-features --features lang-ts
+# features: lang-ts (TypeScript e TSX), lang-js, lang-python, lang-rust
+```
+
+`aspc --version` lista as linguagens que ele tem.
+
 Confira se ele está no seu `PATH`, porque todo hook chama o `aspc`:
 
 ```sh
@@ -65,8 +78,8 @@ O que cada parte faz:
   `axios`.
 - **`guide`**: conselhos que o agente lê. Não são verificados.
 - **`on write` / `on turn_end`**: após cada edição, o agente fica sabendo de
-  qualquer regra que o arquivo viole, e não consegue encerrar o turno enquanto
-  algo falhar.
+  qualquer regra que o arquivo viole, e na primeira vez que tenta encerrar o
+  turno enquanto algo falhar, é mandado de volta para corrigir.
 
 Rode uma verificação para ver em que pé o projeto está:
 
@@ -119,7 +132,15 @@ updated .git/hooks/pre-commit
 | `.agents/hooks.json` | Hooks do Antigravity (com `antigravity`). |
 | `.opencode/plugins/aspc.js` | Um plugin do OpenCode (com `opencode`). |
 | `.aspc/hook.sh` | O script que o hook de cada ferramenta chama. |
-| `.git/hooks/pre-commit` | `aspc check` antes de cada commit. |
+| `.git/hooks/pre-commit` | `aspc check --no-cache` antes de cada commit. |
+
+O `aspc check` também mantém `.aspc/cache/`, os resultados dos arquivos que não
+mudaram desde a última execução. A pasta se ignora no git e pode ser apagada sem
+problema; `aspc check --no-cache` não a usa. O cache não enxerga arquivos que o
+git ignora, então se um import aponta para um arquivo ignorado que você adiciona
+ou apaga, apague `.aspc/cache/` e rode `aspc check` de novo. O `--no-cache`
+sozinho verifica todos os arquivos mas deixa os resultados guardados como
+estavam, então o próximo `aspc check` normal ainda pode reutilizá-los.
 
 Rode `aspc init` de novo sempre que alterar o `repo.aspc`. Configurações de
 hook que não são do aspc são mantidas.

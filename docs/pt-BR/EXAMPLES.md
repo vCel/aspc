@@ -130,7 +130,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|-f)\b/ in cmd: ask
+    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -304,6 +304,7 @@ cmds:
 load secrets from specs/security.aspc
 on turn_end:
   check
+  run test
 ```
 
 `packages/web/repo.aspc`:
@@ -331,6 +332,8 @@ on write:
   arquivos.
 - **Regras compartilhadas são escritas uma vez** e carregadas onde são
   necessárias.
+- **Os testes rodam no fim de cada turno:** depois de `check`, `run test`
+  roda `pnpm -r test` e avisa o agente de qualquer falha.
 - **Uma única verificação cobre o repositório:**
 
   ```
@@ -482,7 +485,7 @@ layer native src-tauri/src/**/*.rs:
 
 rule area(p) max 2:
   if p in native: return native
-  elif p in features or p in ui: return frontend
+  elif p in features or p in ui or p in state or p in ipc: return frontend
   else: return other
 
 on pre_tool:
@@ -536,8 +539,9 @@ on turn_end:
     delegação ao `ffi-reviewer`. Se esse subagente não estiver instalado, o
     agente é orientado a reler o docs/ffi.md e verificar a fronteira ele mesmo.
     Um arquivo de frontend limpo segue para o `run test`.
-  - **`turn_end`:** o agente não consegue terminar enquanto qualquer regra
-    estiver violada em qualquer lugar, incluindo arquivos alterados via Bash.
+  - **`turn_end`:** na primeira vez que o agente tenta terminar enquanto
+    qualquer regra estiver violada em qualquer lugar, incluindo arquivos
+    alterados via Bash, ele é mandado de volta para corrigir.
 - **`rule area(p)`** classifica os caminhos uma vez, e os hooks `read` e
   `write` a usam.
 - **Autotestes** protegem as quatro regras com id: se alguém editar um padrão

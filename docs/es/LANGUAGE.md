@@ -733,7 +733,7 @@ aspc también respeta `NO_COLOR` y `CLICOLOR_FORCE`.
 
 | Comando | Qué hace |
 |---|---|
-| `aspc check` | Comprueba cada archivo contra las reglas de las capas. Sale con 1 si hay infracciones y con 2 si hay un error en la spec. `--exceptions` también lista las infracciones que permiten los comentarios `aspc-allow`. |
+| `aspc check` | Comprueba cada archivo contra las reglas de las capas. Sale con 1 si hay infracciones y con 2 si hay un error en la spec. `--exceptions` también lista las infracciones que permiten los comentarios `aspc-allow`. Los archivos que no han cambiado desde la última ejecución reutilizan sus resultados de `.aspc/cache/` (que se ignora a sí misma en git); `--no-cache` vuelve a comprobar todos los archivos. La caché no ve los archivos que git ignora: después de añadir o borrar un archivo ignorado al que apunta un import, borra `.aspc/cache/` y vuelve a ejecutar `aspc check` (`--no-cache` deja los resultados guardados en su sitio). El hook de pre-commit siempre ejecuta `--no-cache`. |
 | `aspc diff --base main` | Informa solo de las infracciones que son nuevas desde una ref de git; para CI. `--spec-from-head` evalúa con la spec del árbol de trabajo; `--allow-spec-change` permite cambios en los archivos de spec; `--allow-exceptions` permite comentarios `aspc-allow` nuevos. |
 | `aspc baseline` | Registra todas las infracciones actuales en `.aspc/baseline`, para que solo fallen las nuevas. `--prune` elimina las entradas que están corregidas y nunca añade ninguna. Consulta [Línea base](#19-baseline). |
 | `aspc lock` | Registra las firmas `lock` actuales en `.aspc/.lock`. |
@@ -777,7 +777,9 @@ on turn_end:
 
 - **`on write`**: después de cada edición, el agente recibe las reglas incumplidas de ese
   archivo, con sus correcciones, y nada cuando el archivo está bien.
-- **`on turn_end`**: el agente no puede terminar un turno mientras algo falle. Si
+- **`on turn_end`**: la primera vez que el agente intenta terminar un turno mientras algo
+  falle, se le devuelve para que lo arregle; después solo avisa, así que no puede
+  entrar en un bucle. Si
   el repositorio ya tiene infracciones, ejecuta primero `aspc baseline`, o detendrán
   todos los turnos.
 

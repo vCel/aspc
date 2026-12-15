@@ -185,7 +185,7 @@ config:
 | 3,000 个文件，123k 行 | 222 ms | 4.5 ms | 8.1 ms |
 | 10,000 个文件，410k 行 | 683 ms | 7.5 ms | 15.6 ms |
 
-钩子在每次工具调用和编辑时都会运行，因此对于大多数仓库，它们的耗时保持在个位数毫秒。启动程序约需 2 ms。
+`aspc check` 会把每个文件的结果记在 `.aspc/cache/` 中，所以当什么都没变或只变了一个文件时，它会读取文件，但只解析变化的部分：3,000 个文件耗时 12 ms 而不是 154 ms，10,000 个文件耗时 30 ms 而不是 490 ms。上表是使用 `--no-cache` 的结果。钩子在每次工具调用和编辑时都会运行，因此对于大多数仓库，它们的耗时保持在个位数毫秒。启动程序约需 2 ms。
 
 **智能体始终读取的内容大小。** 把 [docs/zh-CN/EXAMPLES.md](docs/zh-CN/EXAMPLES.md) 中的规则写成普通 AGENTS.md，与 `aspc init` 写入 AGENTS.md 的区块进行对比：
 
@@ -196,7 +196,7 @@ config:
 
 因此，对于小型规范，始终加载的规则大小大致相同；对于较大的规范，则约小 13%。这些是字符数和单词数；没有运行分词器，而 token 数因模型而异。更大的节省来自智能体无需预先读取的内容：像示例 7 的 FFI 指南这样的说明，只有当智能体打开匹配的文件时才会加入；规则由钩子强制执行，而不是在文字中反复叙述。
 
-**二进制文件。** `aspc` 的 release 构建为 8.6 MB，内置了 TypeScript、JavaScript、Python 和 Rust 的 tree-sitter 语法。它使用链接时优化构建，并去除了调试符号（见 Cargo.toml 中的 `[profile.release]`）。
+**二进制文件。** `aspc` 的 release 构建为 8.6 MB，内置了 TypeScript、JavaScript、Python 和 Rust 的 tree-sitter 语法。它使用链接时优化构建，并去除了调试符号（见 Cargo.toml 中的 `[profile.release]`）。每种语法都是一个 Cargo feature，所以你可以去掉不用的语言：只保留 TypeScript 时为 6.7 MB，一个都不保留时为 3.7 MB。被去掉的语言的文件会让 `check` 失败，而不是不经检查就通过（见 [docs/zh-CN/GETTING_STARTED.md](docs/zh-CN/GETTING_STARTED.md)）。
 
 <a id="docs"></a>
 ## 文档

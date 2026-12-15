@@ -20,6 +20,15 @@ cargo install --git https://github.com/vCel/aspc
 cargo install --path .
 ```
 
+aspc は TypeScript、JavaScript、Python、Rust を解析します。バイナリを小さくするには、使う言語だけを組み込んでビルドしてください。外した言語のファイルをルールや `limit functions` が解析する必要がある場合、`check`、`diff`、フックはそのファイルで失敗し、追加すべき feature を教えてくれます。なので、外すのはリポジトリにない言語だけにしてください：
+
+```sh
+cargo install --git https://github.com/vCel/aspc --no-default-features --features lang-ts
+# features: lang-ts (TypeScript と TSX), lang-js, lang-python, lang-rust
+```
+
+`aspc --version` で組み込まれている言語を確認できます。
+
 すべてのフックが `aspc` を呼び出すので、`PATH` に入っていることを確認してください：
 
 ```sh
@@ -54,7 +63,7 @@ on turn_end:
 - **`deny`**：パーミッションルールです。ツール呼び出しのたびに、その前にチェックされます。
 - **`layer`**：ファイルのグループと、それに対するルールです。ここでは、`ui` は他のレイヤーから何もインポートできず、`features` は `ui` をインポートできますが `axios` はインポートできません。
 - **`guide`**：エージェントが読むアドバイスです。チェックはされません。
-- **`on write` / `on turn_end`**：エージェントは編集のたびに、そのファイルが違反しているルールについて知らされ、何かが失敗している間はターンを終えられません。
+- **`on write` / `on turn_end`**：エージェントは編集のたびに、そのファイルが違反しているルールについて知らされ、何かが失敗している状態で最初にターンを終えようとすると、修正のために差し戻されます。
 
 チェックを実行して、プロジェクトの現状を確認します：
 
@@ -104,7 +113,9 @@ updated .git/hooks/pre-commit
 | `.agents/hooks.json` | Antigravity のフックです（`antigravity` がある場合）。 |
 | `.opencode/plugins/aspc.js` | OpenCode のプラグインです（`opencode` がある場合）。 |
 | `.aspc/hook.sh` | すべてのツールのフックが呼び出すスクリプトです。 |
-| `.git/hooks/pre-commit` | 各コミットの前に `aspc check` を実行します。 |
+| `.git/hooks/pre-commit` | 各コミットの前に `aspc check --no-cache` を実行します。 |
+
+`aspc check` は `.aspc/cache/` に、前回の実行から変わっていないファイルの結果も保存します。このフォルダーは自分自身を git から除外し、削除しても問題ありません。`aspc check --no-cache` はキャッシュを使いません。キャッシュは git が無視するファイルを見られないので、import が指す無視されたファイルを追加または削除したときは、`.aspc/cache/` を削除して `aspc check` をもう一度実行してください。`--no-cache` だけでは全ファイルをチェックしても保存された結果はそのまま残るため、次の通常の `aspc check` がそれを再利用することがあります。
 
 `repo.aspc` を変更したら、そのたびに `aspc init` をもう一度実行してください。aspc のものではないフック設定はそのまま残ります。
 

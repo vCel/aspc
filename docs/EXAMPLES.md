@@ -122,7 +122,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|-f)\b/ in cmd: ask
+    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -287,6 +287,7 @@ cmds:
 load secrets from specs/security.aspc
 on turn_end:
   check
+  run test
 ```
 
 `packages/web/repo.aspc`:
@@ -312,6 +313,8 @@ on write:
 - **Nested specs are found automatically.** Each package's globs are relative
   to its own folder, and its hooks only run for its own files.
 - **Shared rules are written once** and loaded where they're needed.
+- **The tests run at the end of each turn:** after `check`, `run test` runs
+  `pnpm -r test` and tells the agent about any failure.
 - **One check covers the repo:**
 
   ```
@@ -456,7 +459,7 @@ layer native src-tauri/src/**/*.rs:
 
 rule area(p) max 2:
   if p in native: return native
-  elif p in features or p in ui: return frontend
+  elif p in features or p in ui or p in state or p in ipc: return frontend
   else: return other
 
 on pre_tool:
@@ -509,8 +512,9 @@ on turn_end:
     hand-off. If that sub-agent isn't installed, the agent is told to re-read
     docs/ffi.md and check the boundary itself. A clean frontend file goes on
     to `run test`.
-  - **`turn_end`:** the agent can't finish while any rule is broken anywhere,
-    including files changed through Bash.
+  - **`turn_end`:** the first time the agent tries to finish while any rule is
+    broken anywhere, including files changed through Bash, it's sent back to
+    fix it.
 - **`rule area(p)`** sorts paths once, and the `read` and `write` hooks both
   use it.
 - **Self-tests** guard the four rules with ids: if someone edits a pattern so

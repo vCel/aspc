@@ -112,7 +112,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|-f)\b/ in cmd: ask
+    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -259,6 +259,7 @@ cmds:
 load secrets from specs/security.aspc
 on turn_end:
   check
+  run test
 ```
 
 `packages/web/repo.aspc`：
@@ -283,6 +284,7 @@ on write:
 
 - **ネストしたスペックは自動的に見つかります。** 各パッケージの glob はそのパッケージ自身のフォルダーからの相対パスで、そのフックはそのパッケージ自身のファイルに対してだけ実行されます。
 - **共有ルールは一度だけ書き**、必要な場所で読み込みます。
+- **テストは各ターンの終わりに実行されます：** `check` の後、`run test` が `pnpm -r test` を実行し、失敗があればエージェントに伝えます。
 - **1 回のチェックでリポジトリ全体をカバーします：**
 
   ```
@@ -416,7 +418,7 @@ layer native src-tauri/src/**/*.rs:
 
 rule area(p) max 2:
   if p in native: return native
-  elif p in features or p in ui: return frontend
+  elif p in features or p in ui or p in state or p in ipc: return frontend
   else: return other
 
 on pre_tool:
@@ -457,7 +459,7 @@ on turn_end:
   - **`pre_tool`：** `rm -rf dist` は実行前に拒否されます。計画がない状態で `src/features/Checkout.tsx` を作成しようとすると、「Use the `grill-me` skill: Agree a plan with the user and save it to docs/plans/current.md」とともに拒否されます。既存のファイルの編集が遅くなることはありません。
   - **`read`：** Rust のファイルを開くと、docs/ffi.md がエージェントのコンテキストに追加されます。フロントエンドの作業でそれが読み込まれることはありません。
   - **`write`：** 壊れたファイルは、違反しているルールとともに最初にブロックされます。`run cargo` と `ffi-reviewer` への引き継ぎに進むのは、問題のない Rust のファイルだけです。そのサブエージェントがインストールされていなければ、エージェントは docs/ffi.md を読み直して自分で境界をチェックするよう伝えられます。問題のないフロントエンドのファイルは `run test` に進みます。
-  - **`turn_end`：** Bash で変更されたファイルも含め、どこかでルールが破られている間は、エージェントは作業を終えられません。
+  - **`turn_end`：** Bash で変更されたファイルも含め、どこかでルールが破られている状態でエージェントが最初に作業を終えようとすると、修正のために差し戻されます。
 - **`rule area(p)`** はパスを一度で振り分け、`read` と `write` の両方のフックがそれを使います。
 - **セルフテスト**が id を持つ 4 つのルールを守ります。誰かがパターンを編集して何にもマッチしなくなると、スペックの読み込みが止まります。
 - **例外は意図的なままです。** ルールに id があるので、`// aspc-allow raw-element: native file picker` のような 1 つのコメントで 1 つの違反を許可でき、CI の `aspc diff` がそれをレビューのために報告します。

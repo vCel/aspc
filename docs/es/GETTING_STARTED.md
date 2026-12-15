@@ -24,6 +24,19 @@ cargo install --git https://github.com/vCel/aspc
 cargo install --path .
 ```
 
+aspc analiza TypeScript, JavaScript, Python y Rust. Para que el binario ocupe
+menos, incluye solo los lenguajes que uses. Si una regla o `limit functions`
+necesita analizar un archivo de un lenguaje que se dejó fuera, `check`, `diff` y
+los hooks fallan en ese archivo y te dicen qué feature añadir, así que deja fuera
+solo los lenguajes que tu repositorio no tiene:
+
+```sh
+cargo install --git https://github.com/vCel/aspc --no-default-features --features lang-ts
+# features: lang-ts (TypeScript y TSX), lang-js, lang-python, lang-rust
+```
+
+`aspc --version` lista los lenguajes que incluye.
+
 Comprueba que está en tu `PATH`, porque todos los hooks llaman a `aspc`:
 
 ```sh
@@ -63,7 +76,8 @@ Qué hace cada parte:
   nada de otras capas, y `features` puede importar `ui` pero no `axios`.
 - **`guide`**: un consejo que el agente lee. No se comprueba.
 - **`on write` / `on turn_end`**: después de cada edición, el agente se entera de cualquier
-  regla que incumpla el archivo, y no puede terminar su turno mientras algo falle.
+  regla que incumpla el archivo, y la primera vez que intenta terminar su turno mientras algo falle,
+  se le devuelve para que lo arregle.
 
 Ejecuta una comprobación para ver en qué estado está el proyecto:
 
@@ -115,7 +129,16 @@ updated .git/hooks/pre-commit
 | `.agents/hooks.json` | Los hooks de Antigravity (con `antigravity`). |
 | `.opencode/plugins/aspc.js` | Un plugin de OpenCode (con `opencode`). |
 | `.aspc/hook.sh` | El script al que llama el hook de cada herramienta. |
-| `.git/hooks/pre-commit` | `aspc check` antes de cada commit. |
+| `.git/hooks/pre-commit` | `aspc check --no-cache` antes de cada commit. |
+
+`aspc check` también guarda `.aspc/cache/`, los resultados de los archivos que no
+han cambiado desde su última ejecución. La carpeta se ignora a sí misma en git y
+se puede borrar sin problema; `aspc check --no-cache` no la usa. La caché no ve
+los archivos que git ignora, así que si un import apunta a un archivo ignorado que
+añades o borras, borra `.aspc/cache/` y vuelve a ejecutar `aspc check`.
+`--no-cache` por sí solo comprueba todos los archivos pero deja los resultados
+guardados como estaban, así que el siguiente `aspc check` normal podría
+reutilizarlos.
 
 Vuelve a ejecutar `aspc init` cada vez que cambies `repo.aspc`. La configuración de hooks que
 no es de aspc se conserva.

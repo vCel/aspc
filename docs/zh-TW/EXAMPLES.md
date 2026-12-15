@@ -112,7 +112,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|-f)\b/ in cmd: ask
+    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -259,6 +259,7 @@ cmds:
 load secrets from specs/security.aspc
 on turn_end:
   check
+  run test
 ```
 
 `packages/web/repo.aspc`：
@@ -283,6 +284,7 @@ on write:
 
 - **巢狀規格會被自動找到。** 每個套件的 glob 都相對於它自己的資料夾，它的 hook 也只會針對它自己的檔案執行。
 - **共用規則只寫一次**，並在需要的地方載入。
+- **每個回合結束時執行測試：** 在 `check` 之後，`run test` 會執行 `pnpm -r test`，並把任何失敗告訴代理。
 - **一次檢查涵蓋整個儲存庫：**
 
   ```
@@ -416,7 +418,7 @@ layer native src-tauri/src/**/*.rs:
 
 rule area(p) max 2:
   if p in native: return native
-  elif p in features or p in ui: return frontend
+  elif p in features or p in ui or p in state or p in ipc: return frontend
   else: return other
 
 on pre_tool:
@@ -457,7 +459,7 @@ on turn_end:
   - **`pre_tool`：** `rm -rf dist` 在執行前就會被拒絕。在沒有計畫的情況下建立 `src/features/Checkout.tsx` 會被拒絕，並附上「Use the `grill-me` skill: Agree a plan with the user and save it to docs/plans/current.md」（使用 `grill-me` 技能：與使用者議定計畫，並存到 docs/plans/current.md）。對既有檔案的編輯不會被拖慢。
   - **`read`：** 開啟 Rust 檔案時，會把 docs/ffi.md 加入代理的上下文。前端工作永遠不會載入它。
   - **`write`：** 有問題的檔案會先被擋下，並附上它違反的規則。只有乾淨的 Rust 檔案才會繼續進行 `run cargo` 與 `ffi-reviewer` 交接。如果沒有安裝該子代理，代理會被告知重新閱讀 docs/ffi.md 並自行檢查邊界。乾淨的前端檔案則會繼續進行 `run test`。
-  - **`turn_end`：** 只要任何地方還有任何規則被違反，代理就無法結束，包括透過 Bash 變更的檔案。
+  - **`turn_end`：** 如果任何地方還有規則被違反（包括透過 Bash 變更的檔案），代理第一次嘗試結束時會被退回去修正。
 - **`rule area(p)`** 只分類路徑一次，`read` 與 `write` hook 都會使用它。
 - **自我測試**守護四條具有 id 的規則：如果有人把某個模式改成什麼都比對不到，規格就會無法載入。
 - **例外依然是刻意的。** 因為這些規則有 id，像 `// aspc-allow raw-element: native file picker` 這樣的一則註解就能允許單次違規，而 CI 中的 `aspc diff` 會把它回報出來供審查。
