@@ -10,13 +10,17 @@
 //! list (one that `.gitignore` hides); `aspc check --no-cache` covers it.
 //!
 //! The folder holds its own `.gitignore`, so it never shows up in `git status`.
-//! A cache that is missing, damaged or from another version is ignored.
+//! A cache that is missing, damaged or from another version is ignored, and so
+//! is one where `.aspc`, `.aspc/cache` or `check.json` is a link or not a plain
+//! folder or file: aspc then runs without a cache rather than write through it.
 
 use crate::checker::Violation;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Bump when the file layout or what goes into a result changes.
 const FORMAT: u32 = 1;
@@ -77,31 +81,91 @@ pub fn key<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     hash(&all)
 }
 
+/// Largest cache file that is read. Far above what a large repo writes, so it
+/// only stops a planted or damaged file from being read into memory whole.
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// The cached results for `key`, or an empty map when there are none.
+///
+/// Only a regular file inside real directories is read: a link, a FIFO or a
+/// device at any of `.aspc`, `.aspc/cache` or `check.json` means no cache.
 pub fn load(root: &Path, key: u64) -> HashMap<String, Entry> {
-    let Ok(raw) = fs::read(file(root)) else { return HashMap::new() };
+    if !real_dirs(root, false) {
+        return HashMap::new();
+    }
+    let path = file(root);
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() && m.len() <= MAX_BYTES => {}
+        _ => return HashMap::new(),
+    }
+    let Ok(raw) = fs::read(&path) else { return HashMap::new() };
     match serde_json::from_slice::<OnDisk>(&raw) {
         Ok(d) if d.format == FORMAT && d.key == format!("{key:016x}") => d.files,
         _ => HashMap::new(),
     }
 }
 
+/// Checks that `.aspc` and `.aspc/cache` are real directories, not links, and
+/// with `create` makes the ones that are missing. A link in either place could
+/// send the cache's writes outside the repo, so the cache is skipped instead.
+fn real_dirs(root: &Path, create: bool) -> bool {
+    let mut at = root.to_path_buf();
+    for part in [".aspc", "cache"] {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return false,
+            Err(e) if create && e.kind() == ErrorKind::NotFound => {
+                // `create_dir`, not `create_dir_all`: it never follows a link.
+                if fs::create_dir(&at).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Creates `path` as a new file and writes `bytes`. Fails if anything, a link
+/// included, is already there, so it never writes through a planted entry.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(bytes)
+}
+
 /// Writes the cache. Failing to write it only costs speed, so errors are
-/// ignored. Written to a temporary file first so a reader never sees half.
+/// ignored. Written to a new temporary file first so a reader never sees half,
+/// then renamed over `check.json`, which replaces a link there instead of
+/// following it.
 pub fn save(root: &Path, key: u64, files: HashMap<String, Entry>) {
-    let d = dir(root);
-    if fs::create_dir_all(&d).is_err() {
+    if !real_dirs(root, true) {
         return;
     }
-    let ignore = d.join(".gitignore");
-    if !ignore.exists() {
-        let _ = fs::write(&ignore, "# Written by aspc; safe to delete.\n*\n");
+    let d = dir(root);
+    // A last check that the folder is where it should be, in case a link
+    // above the repo's own folders moved it.
+    match (fs::canonicalize(&d), fs::canonicalize(root)) {
+        (Ok(d), Ok(r)) if d == r.join(".aspc").join("cache") => {}
+        _ => return,
     }
+    // Already there (written earlier, or planted): leave it alone.
+    let _ = write_new(&d.join(".gitignore"), b"# Written by aspc; safe to delete.\n*\n");
     let disk = OnDisk { format: FORMAT, key: format!("{key:016x}"), files };
     let Ok(text) = serde_json::to_vec(&disk) else { return };
-    let tmp = d.join(format!("check.json.{}.tmp", std::process::id()));
-    if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, file(root)).is_err() {
-        let _ = fs::remove_file(&tmp);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_nanos()).unwrap_or(0);
+    let tmp = d.join(format!("check.json.{}.{nanos}.tmp", std::process::id()));
+    match write_new(&tmp, &text) {
+        Ok(()) => {
+            if fs::rename(&tmp, file(root)).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        // Remove only a file this call made, never a planted entry.
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+        }
+        Err(_) => {}
     }
 }
 
@@ -119,5 +183,86 @@ mod tests {
     #[test]
     fn key_keeps_parts_apart() {
         assert_ne!(key([&b"ab"[..], b"c"]), key([&b"a"[..], b"bc"]));
+    }
+    fn entry() -> HashMap<String, Entry> {
+        let mut m = HashMap::new();
+        m.insert("a.rs".into(), Entry { hash: 1, violations: vec![], lock_keys: vec![] });
+        m
+    }
+
+    fn tmp_root(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("aspc-cache-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn save_then_load() {
+        let root = tmp_root("roundtrip");
+        save(&root, 7, entry());
+        assert_eq!(load(&root, 7).len(), 1);
+        assert!(load(&root, 8).is_empty());
+        assert!(dir(&root).join(".gitignore").is_file());
+        // No temporary files are left behind.
+        let left: Vec<_> = fs::read_dir(dir(&root)).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_cache_folder_is_not_written_through() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_root("linkdir");
+        let outside = tmp_root("linkdir-outside");
+        fs::create_dir(root.join(".aspc")).unwrap();
+        symlink(&outside, root.join(".aspc/cache")).unwrap();
+        save(&root, 7, entry());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(load(&root, 7).is_empty());
+        // A linked `.aspc` is refused the same way.
+        let root2 = tmp_root("linkaspc");
+        symlink(&outside, root2.join(".aspc")).unwrap();
+        save(&root2, 7, entry());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        for d in [root, root2, outside] {
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_links_inside_the_folder_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_root("linkfiles");
+        let outside = tmp_root("linkfiles-outside");
+        let victim = outside.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        fs::create_dir_all(dir(&root)).unwrap();
+        symlink(&victim, dir(&root).join(".gitignore")).unwrap();
+        symlink(&victim, file(&root)).unwrap();
+        save(&root, 7, entry());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        // `check.json` was replaced by a real file, not written through.
+        assert!(fs::symlink_metadata(file(&root)).unwrap().file_type().is_file());
+        assert_eq!(load(&root, 7).len(), 1);
+        for d in [root, outside] {
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_cache_file_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_root("linkread");
+        save(&root, 7, entry());
+        let real = dir(&root).join("real.json");
+        fs::rename(file(&root), &real).unwrap();
+        symlink(&real, file(&root)).unwrap();
+        assert!(load(&root, 7).is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
