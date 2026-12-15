@@ -130,7 +130,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|\s[\x22\x27]?-[a-zA-Z]*f)/ in cmd: ask
+    elif /git push.*(--force|\s[\x22\x27\x5c]*-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
