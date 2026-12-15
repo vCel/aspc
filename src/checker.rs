@@ -1496,20 +1496,35 @@ mod tests {
             id: Some("no-fetch".into()),
             allowed: None,
         };
-        for rep in [Some("call the api client"), Some("Button"), None] {
+        for (rep, expected_fix) in [
+            (Some("call the api client"), " -> call the api client"),
+            (Some("Button"), " -> use Button"),
+            (None, ""),
+        ] {
             v.replacement = rep.map(String::from);
-            for id in [Some("no-fetch"), None] {
+            for (id, expected_id) in [(Some("no-fetch"), " (id: no-fetch)"), (None, "")] {
                 v.id = id.map(String::from);
                 let styled = v.render_styled();
-                assert!(styled.contains('\x1b'), "{styled}");
-                assert_eq!(strip(&styled), v.render());
-                assert!(!v.render().contains('\x1b'));
+                let plain = format!("src/a.ts:3 [ui] !ast fetch({expected_fix}{expected_id}");
+                assert_eq!(v.render(), plain);
+                assert_eq!(strip(&styled), plain);
+                for fragment in ["\x1b[1msrc/a.ts:3", "\x1b[35m[ui]", "\x1b[33m!ast fetch("] {
+                    assert!(styled.contains(fragment), "missing {fragment:?} in {styled:?}");
+                }
+                if rep.is_some() {
+                    assert!(styled.contains(&format!("\x1b[32m{}", expected_fix.trim_start())), "{styled:?}");
+                }
+                if id.is_some() {
+                    assert!(styled.contains("\x1b[2m(id: no-fetch)"), "{styled:?}");
+                }
             }
         }
         v.id = Some("no-fetch".into());
         v.allowed = Some("legacy page".into());
+        let exception = v.render_exception_styled();
+        assert!(exception.contains("\x1b[32mallowed: legacy page"), "{exception:?}");
         assert_eq!(
-            strip(&v.render_exception_styled()),
+            strip(&exception),
             "src/a.ts:3 [ui] !ast fetch( (id: no-fetch) allowed: legacy page"
         );
     }
