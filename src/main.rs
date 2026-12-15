@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "aspc", version, about = "Agent Spec — deterministic boundaries & runtime hooks")]
+#[command(name = "aspc", version, long_version = syntax::long_version(), about = "Agent Spec — deterministic boundaries & runtime hooks")]
 struct Cli {
     #[arg(long, default_value = "repo.aspc")]
     spec: PathBuf,
@@ -182,6 +182,20 @@ fn error_label(label: &str) -> String {
 }
 
 /// `note:` in bold cyan.
+/// Says which grammars files needed that this binary was built without.
+/// Returns true when there was one, so `diff` can fail: it compares two runs of
+/// the same build, which would hide the per-file break that `check` reports.
+fn report_missing_grammars() -> bool {
+    let missing = syntax::missing_grammars();
+    for (name, feature) in &missing {
+        anstream::eprintln!(
+            "{} this aspc was built without the {name} grammar, so it can't check {name} files fully; rebuild with `--features {feature}`",
+            error_label("error:")
+        );
+    }
+    !missing.is_empty()
+}
+
 fn note_label() -> String {
     let s = anstyle::Style::new().bold().fg_color(Some(anstyle::AnsiColor::Cyan.into()));
     format!("{s}note:{s:#}")
@@ -247,7 +261,8 @@ fn main() -> ExitCode {
                 Ok(s) => s,
                 Err(c) => return c,
             };
-            match checker::run_check_report(&spec, &root) {
+            let report = checker::run_check_report(&spec, &root);
+            match report {
                 Ok(checker::CheckReport { violations: vs, exceptions: ex, fixed }) => {
                     if exceptions {
                         for e in &ex {
@@ -309,8 +324,10 @@ fn main() -> ExitCode {
                 allow_spec_change,
                 allow_exceptions,
             };
-            match checker::run_diff(&cli.spec, &root, &opts) {
-                Ok(vs) if vs.is_empty() => ExitCode::SUCCESS,
+            let diff = checker::run_diff(&cli.spec, &root, &opts);
+            let missing = diff.is_ok() && report_missing_grammars();
+            match diff {
+                Ok(vs) if vs.is_empty() && !missing => ExitCode::SUCCESS,
                 Ok(vs) => {
                     print_violations(&vs);
                     ExitCode::from(1)
