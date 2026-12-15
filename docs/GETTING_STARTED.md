@@ -20,6 +20,19 @@ cargo install --git https://github.com/vCel/aspc
 cargo install --path .
 ```
 
+aspc parses TypeScript, JavaScript, Python and Rust. To make the binary
+smaller, build in only the languages you use. If a rule or `limit functions`
+needs to parse a file in a language that's left out, `check`, `diff` and the
+hooks fail on that file and tell you which feature to add, so leave out only
+languages your repository doesn't have:
+
+```sh
+cargo install --git https://github.com/vCel/aspc --no-default-features --features lang-ts
+# features: lang-ts (TypeScript and TSX), lang-js, lang-python, lang-rust
+```
+
+`aspc --version` lists the languages it has.
+
 Check that it's on your `PATH`, because every hook calls `aspc`:
 
 ```sh
@@ -109,7 +122,15 @@ updated .git/hooks/pre-commit
 | `.agents/hooks.json` | Antigravity's hooks (with `antigravity`). |
 | `.opencode/plugins/aspc.js` | An OpenCode plugin (with `opencode`). |
 | `.aspc/hook.sh` | The script every tool's hook calls. |
-| `.git/hooks/pre-commit` | `aspc check` before each commit. |
+| `.git/hooks/pre-commit` | `aspc check --no-cache` before each commit. |
+
+`aspc check` also keeps `.aspc/cache/`, the results for files that haven't
+changed since its last run. The folder ignores itself in git and is safe to
+delete; `aspc check --no-cache` skips it. The cache can't see files that git
+ignores, so if an import points at an ignored file that you add or delete,
+delete `.aspc/cache/` and run `aspc check` again. `--no-cache` alone checks
+every file but leaves the stored results as they were, so the next plain
+`aspc check` could still reuse them.
 
 Run `aspc init` again whenever you change `repo.aspc`. Hook settings that
 aren't aspc's are kept.

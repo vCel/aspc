@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::cell::OnceCell;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Violation {
     pub file: String,
     pub line: usize,
@@ -288,10 +288,18 @@ pub fn lock_path(root: &Path) -> PathBuf {
 }
 
 pub fn load_lockfile(root: &Path) -> LockState {
-    let Ok(raw) = fs::read_to_string(lock_path(root)) else {
+    parse_lockfile(fs::read(lock_path(root)).ok().as_deref())
+}
+
+/// Parse lockfile bytes (`None` when there is no lockfile).
+fn parse_lockfile(raw: Option<&[u8]>) -> LockState {
+    let Some(raw) = raw else {
         return LockState::Missing;
     };
-    let value: serde_json::Value = match serde_json::from_str(&raw) {
+    let Ok(raw) = std::str::from_utf8(raw) else {
+        return LockState::Invalid("not UTF-8".into());
+    };
+    let value: serde_json::Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => return LockState::Invalid(e.to_string()),
     };
@@ -547,9 +555,18 @@ pub fn run_self_tests(layer: &Layer) -> Result<(), String> {
                     if ex.fails { "fails" } else { "passes" }
                 )
             })?;
+            let rel = format!("aspc-example.{ext}");
+            // Without the grammar the example can't be judged: the text fallback
+            // may disagree with a full build, and the missing-grammar break would
+            // count as a match. Skip it before checking, so it isn't recorded as a
+            // missing grammar either. A full build still runs it.
+            let lang = Lang::of(&rel);
+            if lang.missing_grammar().is_some() && needs_tree(&cl, lang, &rel) {
+                continue;
+            }
             let mut out = Vec::new();
             let mut keys = Vec::new();
-            check_file(&cl, &ctx, &format!("aspc-example.{ext}"), &ex.code, &mut out, &mut keys);
+            check_file(&cl, &ctx, &rel, &ex.code, &mut out, &mut keys);
             match (ex.fails, out.first()) {
                 (true, None) => {
                     return Err(format!("{at}: self-test failed: this `fails` example doesn't break `{text}`, so the rule may match nothing"))
@@ -577,6 +594,21 @@ struct CheckCtx<'a, 'l> {
     layers: &'a [CompiledLayer<'l>],
     resolver: &'a Resolver,
     locks: &'a LockState,
+}
+
+/// True when checking `rel` against this layer reads the syntax tree: an
+/// import or `uses` rule, an `!ast` pattern that isn't plain text, or a
+/// function limit that applies to the file. Without the grammar, those results
+/// would differ from a full build's.
+fn needs_tree(cl: &CompiledLayer, lang: Lang, rel: &str) -> bool {
+    let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    cl.rules.iter().any(|cr| match cr {
+        CompiledRule::Import { .. } | CompiledRule::Uses { .. } => true,
+        CompiledRule::Ast { pats, .. } => pats.iter().any(|(_, p)| p.uses_tree(lang)),
+        _ => false,
+    }) || cl.layer.limits.iter().any(|l| {
+        matches!(l.target, LimitTarget::Functions) && l.cond.applies(&ext) && !path_excepted(&l.unless, rel)
+    })
 }
 
 fn check_file(cl: &CompiledLayer, ctx: &CheckCtx, rel: &str, content: &str, out: &mut Vec<Violation>, seen_keys: &mut Vec<String>) {
@@ -724,6 +756,13 @@ fn check_file(cl: &CompiledLayer, ctx: &CheckCtx, rel: &str, content: &str, out:
     }
 
     let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if let Some((name, feature)) = lang.missing_grammar()
+        && needs_tree(cl, lang, rel)
+    {
+        syntax::note_missing(lang);
+        *current_id.borrow_mut() = None;
+        push(1, missing_grammar_rule(name, feature), &None);
+    }
     for limit in &cl.layer.limits {
         if !limit.cond.applies(&ext) || path_excepted(&limit.unless, rel) {
             continue;
@@ -784,7 +823,7 @@ fn name_excepted(u: &Unless, name: &str) -> bool {
 /// Every violation, leaving out those recorded in `.aspc/baseline` and those
 /// allowed by an `aspc-allow` comment.
 pub fn run_check(spec: &Spec, root: &Path) -> Result<Vec<Violation>, String> {
-    Ok(run_check_report(spec, root)?.violations)
+    Ok(run_check_report(spec, root, false)?.violations)
 }
 
 pub struct CheckReport {
@@ -795,9 +834,11 @@ pub struct CheckReport {
     pub fixed: usize,
 }
 
-pub fn run_check_report(spec: &Spec, root: &Path) -> Result<CheckReport, String> {
+/// With `cache`, files that haven't changed since the last cached run reuse
+/// their results from `.aspc/cache` (see `cache.rs`). `aspc check` uses it.
+pub fn run_check_report(spec: &Spec, root: &Path, cache: bool) -> Result<CheckReport, String> {
     let (exceptions, all): (Vec<Violation>, Vec<Violation>) =
-        run_check_raw(spec, root)?.into_iter().partition(|v| v.allowed.is_some());
+        run_check_all(spec, root, cache)?.into_iter().partition(|v| v.allowed.is_some());
     let mut base = load_baseline(root)?;
     let violations = apply_baseline(all, &mut base);
     Ok(CheckReport { violations, exceptions, fixed: base.values().sum() })
@@ -805,7 +846,16 @@ pub fn run_check_report(spec: &Spec, root: &Path) -> Result<CheckReport, String>
 
 /// Every violation, baseline or not. `aspc baseline` records these.
 pub fn run_check_raw(spec: &Spec, root: &Path) -> Result<Vec<Violation>, String> {
-    run_check_with(spec, root, &load_lockfile(root), None)
+    run_check_all(spec, root, false)
+}
+
+fn run_check_all(spec: &Spec, root: &Path, cache: bool) -> Result<Vec<Violation>, String> {
+    // One read of the lockfile serves both the check and the cache key, so a
+    // concurrent `aspc lock` can't file old results under the new lock.
+    let lock_raw = fs::read(lock_path(root)).ok();
+    let locks = parse_lockfile(lock_raw.as_deref());
+    let cache_lock = cache.then(|| lock_raw.clone().unwrap_or_default());
+    run_check_inner(spec, root, &locks, None, cache_lock.as_deref())
 }
 
 /// Checks only `only` (root-relative paths). Used by the `write` hook's `load`,
@@ -893,8 +943,31 @@ fn write_baseline(root: &Path, keys: &[String]) -> Result<(), String> {
 }
 
 /// Records every current violation. Returns how many.
+/// The rule text for a file whose grammar this binary leaves out.
+fn missing_grammar_rule(name: &str, feature: &str) -> String {
+    format!("{MISSING_GRAMMAR} {name} grammar, which this aspc build leaves out; rebuild with `--features {feature}`")
+}
+
+const MISSING_GRAMMAR: &str = "needs the";
+
+/// True for the break that [`missing_grammar_rule`] makes.
+pub fn is_missing_grammar(v: &Violation) -> bool {
+    v.id.is_none() && v.rule.starts_with(MISSING_GRAMMAR) && v.rule.contains("grammar, which this aspc build leaves out")
+}
+
+/// A baseline written by a build without some grammars would record breaks
+/// that a full build sees differently, so it isn't written.
+fn refuse_missing_grammars(vs: &[Violation]) -> Result<(), String> {
+    match vs.iter().find(|v| is_missing_grammar(v)) {
+        Some(v) => Err(format!("{}: {}; the baseline was not changed", v.file, v.rule)),
+        None => Ok(()),
+    }
+}
+
 pub fn record_baseline(spec: &Spec, root: &Path) -> Result<usize, String> {
-    let keys: Vec<String> = run_check_raw(spec, root)?
+    let vs = run_check_raw(spec, root)?;
+    refuse_missing_grammars(&vs)?;
+    let keys: Vec<String> = vs
         .iter()
         .filter(|v| v.allowed.is_none())
         .map(baseline_key)
@@ -908,7 +981,9 @@ pub fn prune_baseline(spec: &Spec, root: &Path) -> Result<(usize, usize), String
     let mut base = load_baseline(root)?;
     let before: usize = base.values().sum();
     let mut keep = Vec::new();
-    for v in run_check_raw(spec, root)?.into_iter().filter(|v| v.allowed.is_none()) {
+    let vs = run_check_raw(spec, root)?;
+    refuse_missing_grammars(&vs)?;
+    for v in vs.into_iter().filter(|v| v.allowed.is_none()) {
         let k = baseline_key(&v);
         if let Some(n) = base.get_mut(&k)
             && *n > 0 {
@@ -928,9 +1003,24 @@ pub fn run_check_with(
     locks: &LockState,
     only: Option<&HashSet<String>>,
 ) -> Result<Vec<Violation>, String> {
+    run_check_inner(spec, root, locks, only, None)
+}
+
+/// One file's violations, its `lock` keys, the layers it is in, and what to
+/// cache for it.
+type FileResult = (Vec<Violation>, Vec<String>, Vec<usize>, Option<crate::cache::Entry>);
+
+fn run_check_inner(
+    spec: &Spec,
+    root: &Path,
+    locks: &LockState,
+    only: Option<&HashSet<String>>,
+    cache_lock: Option<&[u8]>,
+) -> Result<Vec<Violation>, String> {
+    // `cache_lock` is the lockfile bytes that `locks` was parsed from; `Some`
+    // turns the cache on.
+    let cache_lock = cache_lock.filter(|_| only.is_none());
     let layers = compile_layers(spec)?;
-    let resolver = Resolver::new(root);
-    let ctx = CheckCtx { layers: &layers, resolver: &resolver, locks };
     let has_lock_rules = layers
         .iter()
         .any(|l| l.rules.iter().any(|r| matches!(r, CompiledRule::Lock(_))));
@@ -972,7 +1062,64 @@ pub fn run_check_with(
                 .chain(l.layer.limits.iter().filter_map(|x| x.id.clone()))
         })
         .collect();
-    let per_file: Vec<(Vec<Violation>, Vec<String>, Vec<usize>)> = files
+    // Everything a cached result can depend on beyond its own file.
+    let mut snapshot = std::collections::HashMap::new();
+    let cache_key = cache_lock.map(|lock_raw| {
+        let spec_text = format!("{spec:?}");
+        let mut list = String::new();
+        let mut dirs = std::collections::BTreeSet::new();
+        for (_, rel) in &files {
+            list.push_str(rel);
+            list.push('\n');
+            let mut dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            loop {
+                if !dirs.insert(dir.to_string()) {
+                    break;
+                }
+                match dir.rsplit_once('/') {
+                    Some((up, _)) => dir = up,
+                    None if dir.is_empty() => break,
+                    None => dir = "",
+                }
+            }
+        }
+        // The resolver reads these whether or not git ignores them, in each
+        // file's folder and every folder above it. Read each once and hand
+        // the same bytes to the resolver, so the key and the check agree.
+        let mut configs = Vec::new();
+        for dir in &dirs {
+            for name in crate::resolve::CONFIG_FILES {
+                let rel = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+                configs.extend_from_slice(rel.as_bytes());
+                let path = root.join(&rel);
+                // A file that exists but can't be read still counts as there
+                // (the Rust resolver only needs Cargo.toml to exist); its
+                // contents are then empty.
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => {
+                        configs.push(1);
+                        configs.extend_from_slice(&crate::cache::hash(&bytes).to_le_bytes());
+                        Some(bytes)
+                    }
+                    Err(_) if path.is_file() => {
+                        configs.push(2);
+                        Some(Vec::new())
+                    }
+                    Err(_) => {
+                        configs.push(0);
+                        None
+                    }
+                };
+                snapshot.insert(rel, bytes);
+            }
+        }
+        crate::cache::key([spec_text.as_bytes(), lock_raw, list.as_bytes(), &configs])
+    });
+    let resolver = Resolver::with_snapshot(root, snapshot);
+    let ctx = CheckCtx { layers: &layers, resolver: &resolver, locks };
+    let cached = cache_key.map(|k| crate::cache::load(root, k)).unwrap_or_default();
+
+    let per_file: Vec<FileResult> = files
         .par_iter()
         .map(|(path, rel)| {
             let matching: Vec<usize> = layers
@@ -984,11 +1131,17 @@ pub fn run_check_with(
             let mut vs = Vec::new();
             let mut keys = Vec::new();
             if matching.is_empty() {
-                return (vs, keys, matching);
+                return (vs, keys, matching, None);
             }
             let Ok(content) = fs::read_to_string(path) else {
-                return (vs, keys, matching); // binary or unreadable
+                return (vs, keys, matching, None); // binary or unreadable
             };
+            let hash = cache_lock.is_some().then(|| crate::cache::hash(content.as_bytes()));
+            if let (Some(h), Some(hit)) = (hash, cached.get(rel))
+                && hit.hash == h
+            {
+                return (hit.violations.clone(), hit.lock_keys.clone(), matching, Some(hit.clone()));
+            }
             for &i in &matching {
                 check_file(&layers[i], &ctx, rel, &content, &mut vs, &mut keys);
             }
@@ -1005,13 +1158,27 @@ pub fn run_check_with(
                     allowed: None,
                 });
             }
-            (vs, keys, matching)
+            let entry = hash.map(|hash| crate::cache::Entry {
+                hash,
+                violations: vs.clone(),
+                lock_keys: keys.clone(),
+            });
+            (vs, keys, matching, entry)
         })
         .collect();
 
+    if let Some(k) = cache_key {
+        let entries = files
+            .iter()
+            .zip(&per_file)
+            .filter_map(|((_, rel), r)| Some((rel.clone(), r.3.clone()?)))
+            .collect();
+        crate::cache::save(root, k, entries);
+    }
+
     let mut seen_keys = HashSet::new();
     let mut layer_hit = vec![false; layers.len()];
-    for (vs, keys, matching) in per_file {
+    for (vs, keys, matching, _) in per_file {
         all.extend(vs);
         seen_keys.extend(keys);
         for i in matching {
@@ -1483,6 +1650,138 @@ mod tests {
         fs::write(p, text).unwrap();
     }
 
+    /// In a build without the Python grammar (`cargo test --no-default-features
+    /// missing_grammar`), a file that needs it fails `check` and `baseline`
+    /// refuses to record; in a full build nothing changes.
+    #[test]
+    fn missing_grammar_fails_check_and_baseline() {
+        let root = tmpdir("missing-grammar");
+        write(&root, "app/a.py", "import requests\n");
+        write(&root, "app/b.py", "x = 1\n");
+        write(&root, "notes/c.py", "import requests\n");
+        let spec = parse_spec(
+            "layer app app/**:\n  !import requests\nlayer notes notes/**:\n  !regex TODO\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        let vs = run_check_raw(&spec, &root).unwrap();
+        let missing: Vec<&str> = vs.iter().filter(|v| is_missing_grammar(v)).map(|v| v.file.as_str()).collect();
+        if cfg!(feature = "lang-python") {
+            assert!(missing.is_empty(), "{vs:?}");
+            assert!(record_baseline(&spec, &root).is_ok());
+        } else {
+            // b.py is parsed for the import rule too; c.py only gets a text rule.
+            assert_eq!(missing, vec!["app/a.py", "app/b.py"], "{vs:?}");
+            assert!(syntax::missing_grammars().contains(&("Python", "lang-python")));
+            let err = record_baseline(&spec, &root).unwrap_err();
+            assert!(err.contains("--features lang-python"), "{err}");
+            assert!(!root.join(".aspc/baseline").exists());
+        }
+
+        // A function limit needs the grammar even with no rule that parses.
+        let limits = parse_spec("layer notes notes/**:\n  limit functions:\n    lines: 40\n", "repo.aspc").unwrap();
+        let n = run_check_raw(&limits, &root).unwrap().iter().filter(|v| is_missing_grammar(v)).count();
+        assert_eq!(n, if cfg!(feature = "lang-python") { 0 } else { 1 });
+
+        // A plain text `!ast` pattern never reads the tree, so it needs no grammar.
+        let text = parse_spec("layer notes notes/**:\n  !ast import requests\n", "repo.aspc").unwrap();
+        let vs = run_check_raw(&text, &root).unwrap();
+        assert!(!vs.iter().any(is_missing_grammar), "{vs:?}");
+        assert_eq!(vs.len(), 1, "{vs:?}");
+
+        // A self-test that needs the grammar is left to a full build: neither a
+        // `fails` that doesn't match nor a valid `passes` is judged without it.
+        let examples = "layer app app/**/*.py:\n  !import requests\n    fails: \"import os\"\n    passes: \"import requests\"\n";
+        let ok = crate::parser::validate_spec(&parse_spec(examples, "repo.aspc").unwrap());
+        assert_eq!(ok.is_ok(), !cfg!(feature = "lang-python"), "{ok:?}");
+    }
+
+    #[test]
+    fn check_cache_reuses_unchanged_files_and_drops_on_any_input_change() {
+        let root = tmpdir("cache");
+        let spec = parse_spec(
+            "layer ui src/ui/**:\n  !ast <button -> ui/Button\nlayer app src/app/**:\n  uses ui\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        let cached = |root: &Path| {
+            let mut v: Vec<String> =
+                run_check_report(&spec, root, true).unwrap().violations.iter().map(|v| v.render()).collect();
+            v.sort();
+            v
+        };
+        let fresh = |root: &Path| {
+            let mut v: Vec<String> = run_check(&spec, root).unwrap().iter().map(|v| v.render()).collect();
+            v.sort();
+            v
+        };
+        write(&root, "src/ui/a.tsx", "export const A = () => <button/>;\n");
+        write(&root, "src/app/b.ts", "import { A } from '../ui/a';\n");
+        let first = cached(&root);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(root.join(".aspc/cache/check.json").is_file());
+        assert_eq!(fs::read_to_string(root.join(".aspc/cache/.gitignore")).unwrap().lines().last(), Some("*"));
+
+        // A hit gives the same answer; a planted wrong entry shows it was read.
+        assert_eq!(cached(&root), first);
+        let path = root.join(".aspc/cache/check.json");
+        let planted = fs::read_to_string(&path).unwrap().replace("ui/Button", "ui/Planted");
+        fs::write(&path, &planted).unwrap();
+        assert!(cached(&root)[0].contains("ui/Planted"));
+
+        // Changing the file, the spec's file list or the lockfile each check again.
+        write(&root, "src/ui/a.tsx", "export const A = () => <button/>;\nexport const B = () => <button/>;\n");
+        assert_eq!(cached(&root), fresh(&root));
+        assert_eq!(cached(&root).len(), 2);
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace("ui/Button", "ui/Planted")).unwrap();
+        write(&root, "src/ui/c.ts", "export const C = 1;\n");
+        assert_eq!(cached(&root), fresh(&root));
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace("ui/Button", "ui/Planted")).unwrap();
+        write(&root, ".aspc/.lock", "{}");
+        assert_eq!(cached(&root), fresh(&root));
+
+        // Moving a file changes the file list, so `uses` results are worked out again.
+        fs::rename(root.join("src/app/b.ts"), root.join("src/ui/b.ts")).unwrap();
+        assert_eq!(cached(&root), fresh(&root));
+
+        // A damaged cache is ignored, and the cache folder is never checked as source.
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(cached(&root), fresh(&root));
+        let all = parse_spec("layer all **:\n  !regex Planted -> x\n", "repo.aspc").unwrap();
+        fs::write(&path, &planted).unwrap();
+        assert!(run_check(&all, &root).unwrap().iter().all(|v| !v.file.starts_with(".aspc/cache")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn check_cache_sees_resolver_configs_that_git_ignores() {
+        let root = tmpdir("cache-ignored-config");
+        let spec = parse_spec(
+            "layer ui src/ui/**:\n  !regex NOPE\nlayer other src/other/**:\n  !regex NOPE\nlayer app src/app/**:\n  uses ui\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        let count = |cache: bool| {
+            if cache { run_check_report(&spec, &root, true).unwrap().violations.len() } else { run_check(&spec, &root).unwrap().len() }
+        };
+        fs::create_dir_all(root.join(".git")).unwrap();
+        write(&root, ".gitignore", "tsconfig.json\n");
+        write(&root, "tsconfig.json", "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/*\"] } } }");
+        write(&root, "src/ui/b.ts", "export const b = 1;\n");
+        write(&root, "src/other/ui/b.ts", "export const b = 1;\n");
+        write(&root, "src/app/a.ts", "import { b } from '@/ui/b';\n");
+        assert!(paths::walk_files(&root).iter().all(|p| !p.ends_with("tsconfig.json")));
+        assert_eq!(count(true), 0);
+        // Pointing `@/*` at a layer `app` may not use is caught on a cached run too.
+        write(&root, "tsconfig.json", "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/other/*\"] } } }");
+        assert_eq!(count(false), 1);
+        assert_eq!(count(true), 1);
+        // So is removing the config.
+        fs::remove_file(root.join("tsconfig.json")).unwrap();
+        assert_eq!(count(true), count(false));
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn styled_lines_match_plain_lines_once_colours_are_taken_out() {
         let strip = |s: &str| Regex::new(r"\x1b\[[0-9;]*m").unwrap().replace_all(s, "").to_string();
@@ -1600,7 +1899,7 @@ mod tests {
              // aspc-allow few-params: matches the callback signature\n\
              export function f(a, b) { return a + b; }\n",
         );
-        let r = run_check_report(&spec, &root).unwrap();
+        let r = run_check_report(&spec, &root, false).unwrap();
         let rendered: Vec<String> = r.violations.iter().map(|v| v.render()).collect();
         // Line 2 is allowed; line 3 has no reason; dialog has no id; raw-dialog is unknown.
         assert_eq!(r.exceptions.len(), 2, "{:?}", r.exceptions);
@@ -1647,7 +1946,7 @@ mod tests {
 
         // Fixing b leaves a stale entry; prune removes it and never adds the new break.
         write(&root, "src/b.tsx", "export const B = 1;\n");
-        assert_eq!(run_check_report(&spec, &root).unwrap().fixed, 1);
+        assert_eq!(run_check_report(&spec, &root, false).unwrap().fixed, 1);
         assert_eq!(prune_baseline(&spec, &root).unwrap(), (1, 1));
         assert_eq!(run_check(&spec, &root).unwrap().len(), 1);
 

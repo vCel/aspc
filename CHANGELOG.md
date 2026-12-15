@@ -1,6 +1,25 @@
 # Unreleased
 
 ## Added
+- Each language grammar is a Cargo feature (`lang-ts`, `lang-js`,
+  `lang-python`, `lang-rust`; all on by default), so a build can leave out
+  languages it doesn't need: 8.6 MB with all four, 6.7 MB with only
+  TypeScript, 3.7 MB with none. A file in a left-out language fails `check`,
+  `diff` and the hooks when a rule or `limit functions` needs to parse it,
+  and `aspc baseline` won't record or prune while one does, so a smaller
+  build can't pass where a full build would fail. `aspc --version` lists the
+  grammars a build has.
+- `aspc check` keeps each file's results in `.aspc/cache/check.json` and
+  reuses them for files whose contents haven't changed: 12 ms instead of
+  154 ms on 3,000 files when nothing or one file changed. The whole cache is
+  dropped when the aspc version, the grammars built in, the spec, the lockfile, the list of files
+  or a `tsconfig.json`, `jsconfig.json` or `Cargo.toml` in a checked file's
+  folder or above it changes, even one that git ignores. Those configs are
+  read once per run, and import resolution uses the same bytes, so a
+  config edited mid-run can't leave a result under the wrong key. The folder ignores
+  itself in git. `--no-cache` checks every file; `diff`, `baseline`, the
+  hooks and MCP never use the cache, and the pre-commit hook that `aspc init`
+  writes runs `aspc check --no-cache`.
 - The README, `docs/GETTING_STARTED.md`, `docs/LANGUAGE.md` and
   `docs/EXAMPLES.md` in Simplified Chinese, Traditional Chinese, Japanese,
   Spanish and Brazilian Portuguese (`README.<lang>.md`, `docs/<lang>/`), with

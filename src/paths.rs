@@ -90,7 +90,8 @@ impl RootPaths {
 pub fn walk_files(root: &Path) -> Vec<PathBuf> {
     ignore::WalkBuilder::new(root)
         .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git")
+        // `.aspc/cache` is aspc's own scratch space, never source to check.
+        .filter_entry(|e| e.file_name() != ".git" && !e.path().ends_with(".aspc/cache"))
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))

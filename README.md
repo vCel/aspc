@@ -203,8 +203,12 @@ process start.
 | 3,000 files, 123k lines | 222 ms | 4.5 ms | 8.1 ms |
 | 10,000 files, 410k lines | 683 ms | 7.5 ms | 15.6 ms |
 
-The hooks run on every tool call and edit, so they stay in single-digit
-milliseconds for most repos. Starting the program takes about 2 ms.
+`aspc check` remembers each file's results in `.aspc/cache/`, so a run where
+nothing or one file changed reads the files but parses only what changed: on
+3,000 files it takes 12 ms instead of 154 ms, and on 10,000 files 30 ms
+instead of 490 ms. The table above is with `--no-cache`. The hooks run on
+every tool call and edit, so they stay in single-digit milliseconds for most
+repos. Starting the program takes about 2 ms.
 
 **Size of what the agent always reads.** The rules from
 [docs/EXAMPLES.md](docs/EXAMPLES.md) written as a plain AGENTS.md, against the
@@ -225,7 +229,11 @@ hooks instead of repeated in prose.
 **Binary.** The release build of `aspc` is 8.6 MB, with the tree-sitter
 grammars for TypeScript, JavaScript, Python and Rust built in. It is built
 with link-time optimization and stripped of debug symbols (see
-`[profile.release]` in Cargo.toml).
+`[profile.release]` in Cargo.toml). Each grammar is a Cargo feature, so you
+can leave out the languages you don't use: with only TypeScript it is 6.7 MB,
+and with none it is 3.7 MB. A file in a left-out language fails `check`
+instead of passing unchecked (see
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md#1-install-aspc)).
 
 ## Docs
 

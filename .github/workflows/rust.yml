@@ -30,3 +30,7 @@ jobs:
       run: cargo test --verbose --locked
     - name: Clippy
       run: cargo clippy --all-targets --locked -- -D warnings
+    - name: Clippy without grammars
+      run: cargo clippy --all-targets --locked --no-default-features -- -D warnings
+    - name: Test the text fallback without grammars
+      run: cargo test --locked --no-default-features missing_grammar
