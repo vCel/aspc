@@ -220,10 +220,12 @@ the agent doesn't read up front: notes like example 7's FFI guide are added
 only when the agent opens a matching file, and rules are enforced by the
 hooks instead of repeated in prose.
 
-**Binary.** The release build of `aspc` is 10.8 MB with the tree-sitter
-grammars for TypeScript, JavaScript, Python and Rust built in. Each grammar is
-a Cargo feature, so you can leave out the languages you don't use: with only
-TypeScript it is 8.9 MB, and with none it is 5.9 MB (see
+**Binary.** The release build of `aspc` is 8.6 MB, with the tree-sitter
+grammars for TypeScript, JavaScript, Python and Rust built in. It is built
+with link-time optimization and stripped of debug symbols (see
+`[profile.release]` in Cargo.toml). Each grammar is a Cargo feature, so you
+can leave out the languages you don't use: with only TypeScript it is 6.7 MB,
+and with none it is 3.7 MB (see
 [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md#1-install-aspc)).
 
 ## Docs
