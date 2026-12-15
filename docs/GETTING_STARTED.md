@@ -112,7 +112,9 @@ updated .git/hooks/pre-commit
 changed since its last run. The folder ignores itself in git and is safe to
 delete; `aspc check --no-cache` skips it. The cache can't see files that git
 ignores, so if an import points at an ignored file that you add or delete,
-run `aspc check --no-cache` once.
+delete `.aspc/cache/` and run `aspc check` again. `--no-cache` alone checks
+every file but leaves the stored results as they were, so the next plain
+`aspc check` could still reuse them.
 
 Run `aspc init` again whenever you change `repo.aspc`. Hook settings that
 aren't aspc's are kept.

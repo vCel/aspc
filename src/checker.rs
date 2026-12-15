@@ -965,8 +965,6 @@ fn run_check_inner(
     // turns the cache on.
     let cache_lock = cache_lock.filter(|_| only.is_none());
     let layers = compile_layers(spec)?;
-    let resolver = Resolver::new(root);
-    let ctx = CheckCtx { layers: &layers, resolver: &resolver, locks };
     let has_lock_rules = layers
         .iter()
         .any(|l| l.rules.iter().any(|r| matches!(r, CompiledRule::Lock(_))));
@@ -1009,6 +1007,7 @@ fn run_check_inner(
         })
         .collect();
     // Everything a cached result can depend on beyond its own file.
+    let mut snapshot = std::collections::HashMap::new();
     let cache_key = cache_lock.map(|lock_raw| {
         let spec_text = format!("{spec:?}");
         let mut list = String::new();
@@ -1028,24 +1027,29 @@ fn run_check_inner(
                 }
             }
         }
-        // The resolver reads these from disk whether or not git ignores them,
-        // in each file's folder and every folder above it.
+        // The resolver reads these whether or not git ignores them, in each
+        // file's folder and every folder above it. Read each once and hand
+        // the same bytes to the resolver, so the key and the check agree.
         let mut configs = Vec::new();
         for dir in &dirs {
-            for name in ["tsconfig.json", "jsconfig.json", "Cargo.toml"] {
+            for name in crate::resolve::CONFIG_FILES {
                 let rel = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
                 configs.extend_from_slice(rel.as_bytes());
-                match fs::read(root.join(&rel)) {
-                    Ok(bytes) => {
+                let bytes = fs::read(root.join(&rel)).ok();
+                match &bytes {
+                    Some(bytes) => {
                         configs.push(1);
-                        configs.extend_from_slice(&crate::cache::hash(&bytes).to_le_bytes());
+                        configs.extend_from_slice(&crate::cache::hash(bytes).to_le_bytes());
                     }
-                    Err(_) => configs.push(0),
+                    None => configs.push(0),
                 }
+                snapshot.insert(rel, bytes);
             }
         }
         crate::cache::key([spec_text.as_bytes(), lock_raw, list.as_bytes(), &configs])
     });
+    let resolver = Resolver::with_snapshot(root, snapshot);
+    let ctx = CheckCtx { layers: &layers, resolver: &resolver, locks };
     let cached = cache_key.map(|k| crate::cache::load(root, k)).unwrap_or_default();
 
     let per_file: Vec<FileResult> = files

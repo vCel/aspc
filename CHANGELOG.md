@@ -6,7 +6,9 @@
   154 ms on 3,000 files when nothing or one file changed. The whole cache is
   dropped when the aspc version, the spec, the lockfile, the list of files
   or a `tsconfig.json`, `jsconfig.json` or `Cargo.toml` in a checked file's
-  folder or above it changes, even one that git ignores. The folder ignores
+  folder or above it changes, even one that git ignores. Those configs are
+  read once per run, and import resolution uses the same bytes, so a
+  config edited mid-run can't leave a result under the wrong key. The folder ignores
   itself in git. `--no-cache` checks every file; `diff`, `baseline`, the
   hooks and MCP never use the cache, and the pre-commit hook that `aspc init`
   writes runs `aspc check --no-cache`.
