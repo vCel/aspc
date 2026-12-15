@@ -12,6 +12,7 @@
 
 use regex::Regex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use tree_sitter::{Node, Parser, Tree};
 
 // ---------------------------------------------------------------------------
@@ -70,15 +71,86 @@ impl Lang {
     }
 
     fn grammar(self) -> Option<tree_sitter::Language> {
-        Some(match self {
-            Lang::Js => tree_sitter_javascript::LANGUAGE.into(),
-            Lang::Ts => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Lang::Python => tree_sitter_python::LANGUAGE.into(),
-            Lang::Other => return None,
-        })
+        match self {
+            #[cfg(feature = "lang-js")]
+            Lang::Js => Some(tree_sitter_javascript::LANGUAGE.into()),
+            #[cfg(feature = "lang-ts")]
+            Lang::Ts => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+            #[cfg(feature = "lang-ts")]
+            Lang::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+            #[cfg(feature = "lang-rust")]
+            Lang::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+            #[cfg(feature = "lang-python")]
+            Lang::Python => Some(tree_sitter_python::LANGUAGE.into()),
+            _ => None,
+        }
     }
+
+    /// The grammar's index in [`GRAMMARS`], or `None` for `Other`.
+    fn grammar_index(self) -> Option<usize> {
+        match self {
+            Lang::Js => Some(0),
+            Lang::Ts | Lang::Tsx => Some(1),
+            Lang::Rust => Some(2),
+            Lang::Python => Some(3),
+            Lang::Other => None,
+        }
+    }
+}
+
+/// Each grammar: its name, the Cargo feature that builds it in, and whether
+/// this binary has it.
+pub const GRAMMARS: [(&str, &str, bool); 4] = [
+    ("JavaScript", "lang-js", cfg!(feature = "lang-js")),
+    ("TypeScript", "lang-ts", cfg!(feature = "lang-ts")),
+    ("Rust", "lang-rust", cfg!(feature = "lang-rust")),
+    ("Python", "lang-python", cfg!(feature = "lang-python")),
+];
+
+impl Lang {
+    /// The grammar this file needs when this binary was built without it, as
+    /// (name, feature), or `None` when it is built in or the file needs none.
+    pub fn missing_grammar(self) -> Option<(&'static str, &'static str)> {
+        let (name, feature, have) = GRAMMARS[self.grammar_index()?];
+        (!have).then_some((name, feature))
+    }
+}
+
+/// One bit per entry of [`GRAMMARS`]: a file needed that grammar and this
+/// binary doesn't have it.
+static MISSING: AtomicU8 = AtomicU8::new(0);
+
+/// Records that a checked file needed `lang`'s grammar and this binary
+/// doesn't have it. Only real checks call this, not self-test examples or a
+/// parse whose tree no rule reads.
+pub fn note_missing(lang: Lang) {
+    if lang.missing_grammar().is_some()
+        && let Some(i) = lang.grammar_index()
+    {
+        MISSING.fetch_or(1 << i, Ordering::Relaxed);
+    }
+}
+
+/// Grammars that files needed since the program started but that aren't
+/// built in, as (name, feature).
+pub fn missing_grammars() -> Vec<(&'static str, &'static str)> {
+    let bits = MISSING.load(Ordering::Relaxed);
+    GRAMMARS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| bits & (1 << i) != 0)
+        .map(|(_, (name, feature, _))| (*name, *feature))
+        .collect()
+}
+
+/// `aspc 0.13.0` plus the grammars this binary has, for `aspc --version`.
+pub fn long_version() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| {
+        let have: Vec<&str> = GRAMMARS.iter().filter(|g| g.2).map(|g| g.0).collect();
+        let have = if have.is_empty() { "none".to_string() } else { have.join(", ") };
+        format!("{}\ngrammars: {have}", env!("CARGO_PKG_VERSION"))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -93,7 +165,8 @@ pub struct Source<'a> {
 
 impl<'a> Source<'a> {
     pub fn parse(text: &'a str, lang: Lang) -> Self {
-        let tree = lang.grammar().and_then(|g| {
+        let grammar = lang.grammar();
+        let tree = grammar.and_then(|g| {
             let mut p = Parser::new();
             p.set_language(&g).ok()?;
             p.parse(text, None)
@@ -527,6 +600,18 @@ fn is_path(p: &str) -> bool {
 }
 
 impl AstPat {
+    /// True when matching this pattern in a `lang` file reads the syntax tree.
+    /// Plain text patterns, and tags or macros outside their language, use
+    /// the text match.
+    pub fn uses_tree(&self, lang: Lang) -> bool {
+        match self {
+            AstPat::Text(_) => false,
+            AstPat::Tag(_) => lang.is_js(),
+            AstPat::Macro(_) => lang == Lang::Rust,
+            AstPat::Call(_) | AstPat::Name(_) => true,
+        }
+    }
+
     pub fn new(p: &str) -> AstPat {
         let p = p.trim();
         if let Some(tag) = p.strip_prefix('<')
@@ -582,12 +667,7 @@ const PATH_KINDS: &[&str] = &[
 pub fn ast_lines(s: &Source, pat: &AstPat) -> Vec<usize> {
     // Tag patterns only mean something in JS, macros only in Rust; elsewhere,
     // and for plain text patterns, use the text match.
-    let by_tree = match pat {
-        AstPat::Text(_) => false,
-        AstPat::Tag(_) => s.lang.is_js(),
-        AstPat::Macro(_) => s.lang == Lang::Rust,
-        AstPat::Call(_) | AstPat::Name(_) => true,
-    };
+    let by_tree = pat.uses_tree(s.lang);
     let mut lines = Vec::new();
     if let (true, Some(tree)) = (by_tree, &s.tree) {
         each_node(tree.root_node(), |n| {
@@ -758,6 +838,29 @@ pub fn text_match(line: &str, pat: &str, lang: Lang) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_version_lists_built_in_grammars() {
+        let v = long_version();
+        assert!(v.starts_with(env!("CARGO_PKG_VERSION")));
+        for (name, _, have) in GRAMMARS {
+            assert_eq!(v.contains(name), have, "{v}");
+        }
+    }
+
+    /// Run with `cargo test --no-default-features missing_grammar`.
+    #[cfg(not(feature = "lang-python"))]
+    #[test]
+    fn missing_grammar_falls_back_to_text_and_is_noted() {
+        let s = Source::parse("import requests\n\ndef f():\n    pass\n", Lang::Python);
+        assert!(!s.clean());
+        let found: Vec<_> = imports(&s).into_iter().map(|r| r.target).collect();
+        assert_eq!(found, vec![Some("requests".to_string())]);
+        assert!(functions(&s).is_empty());
+        // Parsing alone records nothing; a check that needs the tree does.
+        note_missing(Lang::Python);
+        assert!(missing_grammars().contains(&("Python", "lang-python")));
+    }
 
     fn targets(src: &str, path: &str) -> Vec<(usize, Option<String>, ImportKind)> {
         let s = Source::parse(src, Lang::of(path));
