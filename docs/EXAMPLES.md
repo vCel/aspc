@@ -1,3 +1,5 @@
+<p align="center"><a href="EXAMPLES.md">English</a> · <a href="zh-CN/EXAMPLES.md">简体中文</a> · <a href="zh-TW/EXAMPLES.md">繁體中文</a> · <a href="ja/EXAMPLES.md">日本語</a> · <a href="es/EXAMPLES.md">Español</a> · <a href="pt-BR/EXAMPLES.md">Português (Brasil)</a></p>
+
 # aspc examples: AGENTS.md vs aspc
 
 Each example below takes a set of rules you might write in a plain

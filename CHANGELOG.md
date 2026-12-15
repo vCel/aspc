@@ -1,6 +1,10 @@
 # Unreleased
 
 ## Added
+- The README, `docs/GETTING_STARTED.md`, `docs/LANGUAGE.md` and
+  `docs/EXAMPLES.md` in Simplified Chinese, Traditional Chinese, Japanese,
+  Spanish and Brazilian Portuguese (`README.<lang>.md`, `docs/<lang>/`), with
+  a language switcher at the top of every page. English stays the reference.
 - Colour in the terminal for `check`, `diff`, `check --exceptions` and error
   and note labels. Only when printing to a terminal; `--color auto|always|never`
   and `NO_COLOR` / `CLICOLOR_FORCE` change that. Hook, MCP and agent output

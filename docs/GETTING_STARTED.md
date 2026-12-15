@@ -1,3 +1,5 @@
+<p align="center"><a href="GETTING_STARTED.md">English</a> · <a href="zh-CN/GETTING_STARTED.md">简体中文</a> · <a href="zh-TW/GETTING_STARTED.md">繁體中文</a> · <a href="ja/GETTING_STARTED.md">日本語</a> · <a href="es/GETTING_STARTED.md">Español</a> · <a href="pt-BR/GETTING_STARTED.md">Português (Brasil)</a></p>
+
 # Getting started with aspc
 
 This guide takes a project from nothing to an agent that is checked

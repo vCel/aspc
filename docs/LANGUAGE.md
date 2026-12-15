@@ -1,3 +1,5 @@
+<p align="center"><a href="LANGUAGE.md">English</a> · <a href="zh-CN/LANGUAGE.md">简体中文</a> · <a href="zh-TW/LANGUAGE.md">繁體中文</a> · <a href="ja/LANGUAGE.md">日本語</a> · <a href="es/LANGUAGE.md">Español</a> · <a href="pt-BR/LANGUAGE.md">Português (Brasil)</a></p>
+
 # The aspc language (v0.13)
 
 aspc reads one spec file, `repo.aspc`, and turns it into three things:
