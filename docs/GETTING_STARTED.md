@@ -1,3 +1,5 @@
+<p align="center"><a href="GETTING_STARTED.md">English</a> · <a href="zh-CN/GETTING_STARTED.md">简体中文</a> · <a href="zh-TW/GETTING_STARTED.md">繁體中文</a> · <a href="ja/GETTING_STARTED.md">日本語</a> · <a href="es/GETTING_STARTED.md">Español</a> · <a href="pt-BR/GETTING_STARTED.md">Português (Brasil)</a></p>
+
 # Getting started with aspc
 
 This guide takes a project from nothing to an agent that is checked
@@ -69,7 +71,8 @@ What each part does:
   nothing from other layers, and `features` may import `ui` but not `axios`.
 - **`guide`**: advice the agent reads. It isn't checked.
 - **`on write` / `on turn_end`**: after each edit the agent hears about any
-  rule the file breaks, and it can't end its turn while anything fails.
+  rule the file breaks, and the first time it tries to end its turn while
+  anything fails, it's sent back to fix it.
 
 Run a check to see where the project stands:
 

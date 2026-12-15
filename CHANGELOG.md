@@ -20,6 +20,10 @@
   itself in git. `--no-cache` checks every file; `diff`, `baseline`, the
   hooks and MCP never use the cache, and the pre-commit hook that `aspc init`
   writes runs `aspc check --no-cache`.
+- The README, `docs/GETTING_STARTED.md`, `docs/LANGUAGE.md` and
+  `docs/EXAMPLES.md` in Simplified Chinese, Traditional Chinese, Japanese,
+  Spanish and Brazilian Portuguese (`README.<lang>.md`, `docs/<lang>/`), with
+  a language switcher at the top of every page. English stays the reference.
 - Release builds use link-time optimization, one codegen unit and strip
   debug symbols: the binary goes from 10.8 MB to 8.6 MB and `check` is a
   little faster. A release build takes about twice as long.
@@ -63,6 +67,11 @@
 - Cline: finishing a task (`attempt_completion`) gets `pre_tool` rules and
   `config` asks and denies first, every time, before the once-only end of
   turn check.
+- Docs: the force-push example now also asks on combined or quoted flags
+  like `-fu`, `"-f"` and `\-f`, the Tauri example runs the tests after edits in
+  `src/state` and `src/ipc`, the monorepo example runs `pnpm -r test` at the
+  end of each turn, and the docs say that `turn_end` sends the agent back
+  once, then lets the turn end (not every tool shows a warning).
 
 # aspc 0.13.0
 

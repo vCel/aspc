@@ -13,6 +13,8 @@
   <a href="docs/GETTING_STARTED.md"><img alt="Works with 6 coding tools" src="docs/assets/badge-agents.svg"></a>
 </p>
 
+<p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português (Brasil)</a></p>
+
 aspc (Agent Spec) keeps coding agents inside your architecture. You write the
 rules once in `repo.aspc`, and aspc checks every file against them, feeds the
 breaks back to the agent while it works, and gates pull requests in CI.
@@ -239,6 +241,10 @@ instead of passing unchecked (see
 - [docs/LANGUAGE.md](docs/LANGUAGE.md): the full language reference.
 - [docs/EXAMPLES.md](docs/EXAMPLES.md): worked examples, each compared with a plain AGENTS.md.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version.
+
+The README and the three guides are also in 简体中文, 繁體中文, 日本語, Español
+and Português (Brasil): use the links at the top of each page. English is the
+reference; a translation may lag behind it.
 - [repo.aspc](repo.aspc): a larger example spec.
 
 ## Contributing

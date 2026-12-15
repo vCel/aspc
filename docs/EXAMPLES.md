@@ -1,3 +1,5 @@
+<p align="center"><a href="EXAMPLES.md">English</a> · <a href="zh-CN/EXAMPLES.md">简体中文</a> · <a href="zh-TW/EXAMPLES.md">繁體中文</a> · <a href="ja/EXAMPLES.md">日本語</a> · <a href="es/EXAMPLES.md">Español</a> · <a href="pt-BR/EXAMPLES.md">Português (Brasil)</a></p>
+
 # aspc examples: AGENTS.md vs aspc
 
 Each example below takes a set of rules you might write in a plain
@@ -120,7 +122,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|-f)\b/ in cmd: ask
+    elif /git push.*(--force|\s[\x22\x27\x5c]*-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -285,6 +287,7 @@ cmds:
 load secrets from specs/security.aspc
 on turn_end:
   check
+  run test
 ```
 
 `packages/web/repo.aspc`:
@@ -310,6 +313,10 @@ on write:
 - **Nested specs are found automatically.** Each package's globs are relative
   to its own folder, and its hooks only run for its own files.
 - **Shared rules are written once** and loaded where they're needed.
+- **The tests run at the end of each turn:** after `check`, `run test` runs
+  `pnpm -r test` and tells the agent about any failure. Like `check`, it
+  sends the agent back once at most, so the fix isn't tested again in that
+  turn; run the tests in CI too.
 - **One check covers the repo:**
 
   ```
@@ -454,7 +461,7 @@ layer native src-tauri/src/**/*.rs:
 
 rule area(p) max 2:
   if p in native: return native
-  elif p in features or p in ui: return frontend
+  elif p in features or p in ui or p in state or p in ipc: return frontend
   else: return other
 
 on pre_tool:
@@ -507,8 +514,9 @@ on turn_end:
     hand-off. If that sub-agent isn't installed, the agent is told to re-read
     docs/ffi.md and check the boundary itself. A clean frontend file goes on
     to `run test`.
-  - **`turn_end`:** the agent can't finish while any rule is broken anywhere,
-    including files changed through Bash.
+  - **`turn_end`:** the first time the agent tries to finish while any rule is
+    broken anywhere, including files changed through Bash, it's sent back to
+    fix it.
 - **`rule area(p)`** sorts paths once, and the `read` and `write` hooks both
   use it.
 - **Self-tests** guard the four rules with ids: if someone edits a pattern so

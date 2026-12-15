@@ -1,3 +1,5 @@
+<p align="center"><a href="LANGUAGE.md">English</a> · <a href="zh-CN/LANGUAGE.md">简体中文</a> · <a href="zh-TW/LANGUAGE.md">繁體中文</a> · <a href="ja/LANGUAGE.md">日本語</a> · <a href="es/LANGUAGE.md">Español</a> · <a href="pt-BR/LANGUAGE.md">Português (Brasil)</a></p>
+
 # The aspc language (v0.13)
 
 aspc reads one spec file, `repo.aspc`, and turns it into three things:
@@ -596,7 +598,7 @@ An action line does one thing. `[a, b]` does several.
 | `ask` | Ask the user before the tool call runs. |
 | `allow` | Do nothing; useful as an explicit branch. |
 | `exit` | Stop this hook here. |
-| `check` | Run the full `aspc check`. On `turn_end` it stops the agent once while anything fails, then only warns, so it can't loop. |
+| `check` | Run the full `aspc check`. On `turn_end` it stops the agent once while anything fails, then lets the turn end, so it can't loop. |
 | `prompt "text"` or `"text"` | Add a message for the agent. |
 | `inject layer.<name>` | Add that layer's compiled rules to the agent's context. |
 | `inject <snippet>` | Add a text snippet from `use <file> as <snippet>`. |
@@ -739,7 +741,9 @@ on turn_end:
 
 - **`on write`**: after each edit, the agent gets the broken rules for that
   file, with their fixes, and nothing when the file is fine.
-- **`on turn_end`**: the agent can't finish a turn while anything fails. If
+- **`on turn_end`**: the first time the agent tries to finish a turn while
+  anything fails, it's sent back to fix it; after that the turn can end, so
+  it can't loop. If
   the repo already has violations, run `aspc baseline` first, or they will
   stop every turn.
 
