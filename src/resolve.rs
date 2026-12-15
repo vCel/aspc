@@ -32,7 +32,15 @@ pub struct Resolver {
     root: PathBuf,
     /// Folder (root-relative) -> config that applies to files in it.
     ts_cache: Mutex<HashMap<String, Option<Arc<TsPaths>>>>,
+    /// Config files read once up front (root-relative path -> bytes, or
+    /// `None` when absent). When set, the resolver uses these instead of
+    /// reading the disk again, so a check and its cache key see the same
+    /// config even if a file changes mid-run.
+    snapshot: HashMap<String, Option<Vec<u8>>>,
 }
+
+/// Config files the resolver reads in each folder.
+pub const CONFIG_FILES: [&str; 3] = ["tsconfig.json", "jsconfig.json", "Cargo.toml"];
 
 fn parent_rel(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(d, _)| d)
@@ -117,7 +125,27 @@ fn jsonc_to_json(src: &str) -> String {
 
 impl Resolver {
     pub fn new(root: &Path) -> Self {
-        Resolver { root: root.to_path_buf(), ts_cache: Mutex::new(HashMap::new()) }
+        Resolver { root: root.to_path_buf(), ts_cache: Mutex::new(HashMap::new()), snapshot: HashMap::new() }
+    }
+
+    /// A resolver that answers config lookups from `snapshot` (see
+    /// [`CONFIG_FILES`]); paths missing from it are read from disk.
+    pub fn with_snapshot(root: &Path, snapshot: HashMap<String, Option<Vec<u8>>>) -> Self {
+        Resolver { snapshot, ..Resolver::new(root) }
+    }
+
+    fn config(&self, rel: &str) -> Option<Vec<u8>> {
+        match self.snapshot.get(rel) {
+            Some(bytes) => bytes.clone(),
+            None => std::fs::read(self.root.join(rel)).ok(),
+        }
+    }
+
+    fn config_exists(&self, rel: &str) -> bool {
+        match self.snapshot.get(rel) {
+            Some(bytes) => bytes.is_some(),
+            None => self.is_file(rel),
+        }
     }
 
     fn is_file(&self, rel: &str) -> bool {
@@ -180,7 +208,7 @@ impl Resolver {
             .iter()
             .find_map(|name| {
                 let rel = join_rel(dir, name);
-                let text = std::fs::read_to_string(self.root.join(&rel)).ok()?;
+                let text = String::from_utf8(self.config(&rel)?).ok()?;
                 let json: serde_json::Value = serde_json::from_str(&jsonc_to_json(&text)).ok()?;
                 Some(Arc::new(self.read_ts_paths(dir, &json)))
             })
@@ -250,7 +278,7 @@ impl Resolver {
     fn rust_module_of(&self, from_rel: &str) -> Option<(String, Vec<String>)> {
         let mut dir = parent_rel(from_rel).to_string();
         loop {
-            if self.is_file(&join_rel(&dir, "Cargo.toml")) {
+            if self.config_exists(&join_rel(&dir, "Cargo.toml")) {
                 break;
             }
             if dir.is_empty() {
@@ -411,6 +439,25 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_wins_over_later_disk_changes() {
+        let a = "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/a/*\"] } } }";
+        let root = tree(
+            "snapshot",
+            &[("tsconfig.json", a), ("src/a/x.ts", ""), ("src/b/x.ts", ""), ("src/main.ts", "")],
+        );
+        let mut snap = HashMap::new();
+        snap.insert("tsconfig.json".to_string(), Some(a.as_bytes().to_vec()));
+        snap.insert("src/tsconfig.json".to_string(), None);
+        // The config changes on disk after the snapshot was taken.
+        fs::write(root.join("tsconfig.json"), a.replace("src/a/*", "src/b/*")).unwrap();
+        fs::write(root.join("src/tsconfig.json"), a.replace("src/a/*", "b/*")).unwrap();
+        let r = Resolver::with_snapshot(&root, snap);
+        assert_eq!(r.resolve("src/main.ts", "@/x", Family::Js).as_deref(), Some("src/a/x.ts"));
+        assert_eq!(Resolver::new(&root).resolve("src/main.ts", "@/x", Family::Js).as_deref(), Some("src/b/x.ts"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn rust_crate_self_and_super() {
         let root = tree(
             "rs",
@@ -431,6 +478,13 @@ mod tests {
         assert_eq!(res("src/features/card.rs", "super::helpers").as_deref(), Some("src/features.rs"));
         assert_eq!(res("src/features/card.rs", "crate::Config").as_deref(), Some("src/lib.rs"));
         assert_eq!(res("src/features/card.rs", "std::fs"), None);
+        // A Cargo.toml the snapshot saw but couldn't read still marks the crate.
+        let mut snap = HashMap::new();
+        snap.insert("Cargo.toml".to_string(), Some(Vec::new()));
+        snap.insert("src/Cargo.toml".to_string(), None);
+        snap.insert("src/features/Cargo.toml".to_string(), None);
+        let r = Resolver::with_snapshot(&root, snap);
+        assert_eq!(r.resolve("src/features/card.rs", "crate::ui::Theme", Family::Rust).as_deref(), Some("src/ui/mod.rs"));
         let _ = fs::remove_dir_all(&root);
     }
 

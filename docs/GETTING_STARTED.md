@@ -119,7 +119,15 @@ updated .git/hooks/pre-commit
 | `.agents/hooks.json` | Antigravity's hooks (with `antigravity`). |
 | `.opencode/plugins/aspc.js` | An OpenCode plugin (with `opencode`). |
 | `.aspc/hook.sh` | The script every tool's hook calls. |
-| `.git/hooks/pre-commit` | `aspc check` before each commit. |
+| `.git/hooks/pre-commit` | `aspc check --no-cache` before each commit. |
+
+`aspc check` also keeps `.aspc/cache/`, the results for files that haven't
+changed since its last run. The folder ignores itself in git and is safe to
+delete; `aspc check --no-cache` skips it. The cache can't see files that git
+ignores, so if an import points at an ignored file that you add or delete,
+delete `.aspc/cache/` and run `aspc check` again. `--no-cache` alone checks
+every file but leaves the stored results as they were, so the next plain
+`aspc check` could still reuse them.
 
 Run `aspc init` again whenever you change `repo.aspc`. Hook settings that
 aren't aspc's are kept.

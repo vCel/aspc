@@ -1,4 +1,5 @@
 mod ast;
+mod cache;
 mod checker;
 mod explain;
 mod exporter;
@@ -57,6 +58,10 @@ enum Commands {
         /// Also list the breaks that `aspc-allow` comments allow
         #[arg(long)]
         exceptions: bool,
+        /// Check every file again instead of reusing results from
+        /// `.aspc/cache` for files that haven't changed
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Report violations that are new since a base Git ref (for CI PR gates)
     Diff {
@@ -256,13 +261,12 @@ fn main() -> ExitCode {
                 }
             },
         },
-        Commands::Check { root, exceptions } => {
+        Commands::Check { root, exceptions, no_cache } => {
             let spec = match load(&cli.spec, &root) {
                 Ok(s) => s,
                 Err(c) => return c,
             };
-            let report = checker::run_check_report(&spec, &root);
-            match report {
+            match checker::run_check_report(&spec, &root, !no_cache) {
                 Ok(checker::CheckReport { violations: vs, exceptions: ex, fixed }) => {
                     if exceptions {
                         for e in &ex {

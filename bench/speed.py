@@ -31,7 +31,14 @@ def t(cmd, inp=None, n=5):
         s=time.perf_counter(); r=subprocess.run(cmd,cwd=d,input=inp,capture_output=True,text=True); xs.append(time.perf_counter()-s)
     return statistics.median(xs)*1000, r.returncode
 print(f"files {N}, lines {lines_total}")
-ms, rc = t([B,"check"], n=7); out = subprocess.run([B,"check"],cwd=d,capture_output=True,text=True); print(f"check: {ms:.0f} ms (rc {rc}, {(out.stdout+out.stderr).count('raw-elements')} breaks reported)")
+ms, rc = t([B,"check","--no-cache"], n=7); out = subprocess.run([B,"check","--no-cache"],cwd=d,capture_output=True,text=True); print(f"check --no-cache: {ms:.0f} ms (rc {rc}, {(out.stdout+out.stderr).count('raw-elements')} breaks reported)")
+subprocess.run([B,"check"],cwd=d,capture_output=True)
+ms, rc = t([B,"check"], n=7); print(f"check, nothing changed since the last run: {ms:.0f} ms")
+edited = os.path.join(d,"src/features/m1.tsx"); xs = []
+for k in range(7):
+    open(edited,"a").write(f"// edit {k}\n")
+    s=time.perf_counter(); subprocess.run([B,"check"],cwd=d,capture_output=True); xs.append(time.perf_counter()-s)
+print(f"check, one file edited: {statistics.median(xs)*1000:.0f} ms")
 pre = json.dumps({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"npm test"}})
 ms, rc = t([B,"hook","pre_tool"], pre, 31); print(f"hook pre_tool: {ms:.1f} ms")
 w = json.dumps({"hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{"file_path":os.path.join(d,"src/features/m1.tsx")}})
