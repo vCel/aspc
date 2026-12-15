@@ -550,6 +550,12 @@ pub fn run_self_tests(layer: &Layer) -> Result<(), String> {
             let mut out = Vec::new();
             let mut keys = Vec::new();
             check_file(&cl, &ctx, &format!("aspc-example.{ext}"), &ex.code, &mut out, &mut keys);
+            // Without the grammar the example can't be judged: the text fallback
+            // may disagree with a full build, and the missing-grammar break would
+            // count as a match. A full build still runs it.
+            if out.iter().any(is_missing_grammar) {
+                continue;
+            }
             match (ex.fails, out.first()) {
                 (true, None) => {
                     return Err(format!("{at}: self-test failed: this `fails` example doesn't break `{text}`, so the rule may match nothing"))
@@ -728,8 +734,15 @@ fn check_file(cl: &CompiledLayer, ctx: &CheckCtx, rel: &str, content: &str, out:
     let needs_functions = cl.layer.limits.iter().any(|l| {
         matches!(l.target, LimitTarget::Functions) && l.cond.applies(&ext) && !path_excepted(&l.unless, rel)
     });
+    // Only rules that read the syntax tree count: imports, `uses`, and `!ast`
+    // patterns that aren't plain text. Their results would differ in a full build.
+    let needs_tree = cl.rules.iter().any(|cr| match cr {
+        CompiledRule::Import { .. } | CompiledRule::Uses { .. } => true,
+        CompiledRule::Ast { pats, .. } => pats.iter().any(|(_, p)| p.uses_tree(lang)),
+        _ => false,
+    });
     if let Some((name, feature)) = lang.missing_grammar()
-        && (needs_functions || parsed.get().is_some())
+        && (needs_functions || needs_tree)
     {
         *current_id.borrow_mut() = None;
         push(1, missing_grammar_rule(name, feature), &None);
@@ -1549,6 +1562,18 @@ mod tests {
         let limits = parse_spec("layer notes notes/**:\n  limit functions:\n    lines: 40\n", "repo.aspc").unwrap();
         let n = run_check_raw(&limits, &root).unwrap().iter().filter(|v| is_missing_grammar(v)).count();
         assert_eq!(n, if cfg!(feature = "lang-python") { 0 } else { 1 });
+
+        // A plain text `!ast` pattern never reads the tree, so it needs no grammar.
+        let text = parse_spec("layer notes notes/**:\n  !ast import requests\n", "repo.aspc").unwrap();
+        let vs = run_check_raw(&text, &root).unwrap();
+        assert!(!vs.iter().any(is_missing_grammar), "{vs:?}");
+        assert_eq!(vs.len(), 1, "{vs:?}");
+
+        // A self-test that needs the grammar is left to a full build: neither a
+        // `fails` that doesn't match nor a valid `passes` is judged without it.
+        let examples = "layer app app/**/*.py:\n  !import requests\n    fails: \"import os\"\n    passes: \"import requests\"\n";
+        let ok = crate::parser::validate_spec(&parse_spec(examples, "repo.aspc").unwrap());
+        assert_eq!(ok.is_ok(), !cfg!(feature = "lang-python"), "{ok:?}");
     }
 
     #[test]

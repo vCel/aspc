@@ -594,6 +594,18 @@ fn is_path(p: &str) -> bool {
 }
 
 impl AstPat {
+    /// True when matching this pattern in a `lang` file reads the syntax tree.
+    /// Plain text patterns, and tags or macros outside their language, use
+    /// the text match.
+    pub fn uses_tree(&self, lang: Lang) -> bool {
+        match self {
+            AstPat::Text(_) => false,
+            AstPat::Tag(_) => lang.is_js(),
+            AstPat::Macro(_) => lang == Lang::Rust,
+            AstPat::Call(_) | AstPat::Name(_) => true,
+        }
+    }
+
     pub fn new(p: &str) -> AstPat {
         let p = p.trim();
         if let Some(tag) = p.strip_prefix('<')
@@ -649,12 +661,7 @@ const PATH_KINDS: &[&str] = &[
 pub fn ast_lines(s: &Source, pat: &AstPat) -> Vec<usize> {
     // Tag patterns only mean something in JS, macros only in Rust; elsewhere,
     // and for plain text patterns, use the text match.
-    let by_tree = match pat {
-        AstPat::Text(_) => false,
-        AstPat::Tag(_) => s.lang.is_js(),
-        AstPat::Macro(_) => s.lang == Lang::Rust,
-        AstPat::Call(_) | AstPat::Name(_) => true,
-    };
+    let by_tree = pat.uses_tree(s.lang);
     let mut lines = Vec::new();
     if let (true, Some(tree)) = (by_tree, &s.tree) {
         each_node(tree.root_node(), |n| {
