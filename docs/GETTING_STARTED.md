@@ -18,6 +18,17 @@ cargo install --git https://github.com/vCel/aspc
 cargo install --path .
 ```
 
+aspc parses TypeScript, JavaScript, Python and Rust. To make the binary
+smaller, build in only the languages you use. Files in a language that's left
+out are checked by text matching, and `limit functions` skips them:
+
+```sh
+cargo install --git https://github.com/vCel/aspc --no-default-features --features lang-ts
+# features: lang-ts (TypeScript and TSX), lang-js, lang-python, lang-rust
+```
+
+`aspc --version` lists the languages it has.
+
 Check that it's on your `PATH`, because every hook calls `aspc`:
 
 ```sh

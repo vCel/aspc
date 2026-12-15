@@ -10,6 +10,17 @@ readme = "README.md"
 keywords = ["ai", "agents", "linter", "architecture", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
+# Each language grammar can be left out to make the binary smaller. A file in
+# a language whose grammar isn't built in is checked by text matching, the way
+# `.vue` or `.svelte` files are, and `limit functions` skips it.
+#   cargo install aspc --no-default-features --features lang-ts
+[features]
+default = ["lang-js", "lang-ts", "lang-rust", "lang-python"]
+lang-js = ["dep:tree-sitter-javascript"]
+lang-ts = ["dep:tree-sitter-typescript"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-python = ["dep:tree-sitter-python"]
+
 [dependencies]
 anstream = "1"
 anstyle = "1"
@@ -21,7 +32,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tree-sitter = "0.25"
-tree-sitter-javascript = "0.23"
-tree-sitter-python = "0.23"
-tree-sitter-rust = "0.23"
-tree-sitter-typescript = "0.23"
+tree-sitter-javascript = { version = "0.23", optional = true }
+tree-sitter-python = { version = "0.23", optional = true }
+tree-sitter-rust = { version = "0.23", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }

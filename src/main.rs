@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "aspc", version, about = "Agent Spec — deterministic boundaries & runtime hooks")]
+#[command(name = "aspc", version, long_version = syntax::long_version(), about = "Agent Spec — deterministic boundaries & runtime hooks")]
 struct Cli {
     #[arg(long, default_value = "repo.aspc")]
     spec: PathBuf,
@@ -182,6 +182,16 @@ fn error_label(label: &str) -> String {
 }
 
 /// `note:` in bold cyan.
+/// Says which grammars files needed that this binary was built without.
+fn note_missing_grammars() {
+    for (name, feature) in syntax::missing_grammars() {
+        anstream::eprintln!(
+            "{} this aspc was built without the {name} grammar, so {name} files were checked by text matching and `limit functions` skipped them; rebuild with `--features {feature}` to parse them",
+            note_label()
+        );
+    }
+}
+
 fn note_label() -> String {
     let s = anstyle::Style::new().bold().fg_color(Some(anstyle::AnsiColor::Cyan.into()));
     format!("{s}note:{s:#}")
@@ -247,7 +257,9 @@ fn main() -> ExitCode {
                 Ok(s) => s,
                 Err(c) => return c,
             };
-            match checker::run_check_report(&spec, &root) {
+            let report = checker::run_check_report(&spec, &root);
+            note_missing_grammars();
+            match report {
                 Ok(checker::CheckReport { violations: vs, exceptions: ex, fixed }) => {
                     if exceptions {
                         for e in &ex {
@@ -309,7 +321,9 @@ fn main() -> ExitCode {
                 allow_spec_change,
                 allow_exceptions,
             };
-            match checker::run_diff(&cli.spec, &root, &opts) {
+            let diff = checker::run_diff(&cli.spec, &root, &opts);
+            note_missing_grammars();
+            match diff {
                 Ok(vs) if vs.is_empty() => ExitCode::SUCCESS,
                 Ok(vs) => {
                     print_violations(&vs);

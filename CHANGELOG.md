@@ -1,6 +1,12 @@
 # Unreleased
 
 ## Added
+- Each language grammar is a Cargo feature (`lang-ts`, `lang-js`,
+  `lang-python`, `lang-rust`; all on by default), so a build can leave out
+  languages it doesn't need: 10.8 MB with all four, 8.9 MB with only
+  TypeScript, 5.9 MB with none. Files in a left-out language are checked by
+  text matching and `limit functions` skips them; `check` and `diff` say so
+  in a note. `aspc --version` lists the grammars a build has.
 - Colour in the terminal for `check`, `diff`, `check --exceptions` and error
   and note labels. Only when printing to a terminal; `--color auto|always|never`
   and `NO_COLOR` / `CLICOLOR_FORCE` change that. Hook, MCP and agent output
