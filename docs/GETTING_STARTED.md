@@ -108,6 +108,10 @@ updated .git/hooks/pre-commit
 | `.aspc/hook.sh` | The script every tool's hook calls. |
 | `.git/hooks/pre-commit` | `aspc check` before each commit. |
 
+`aspc check` also keeps `.aspc/cache/`, the results for files that haven't
+changed since its last run. The folder ignores itself in git and is safe to
+delete; `aspc check --no-cache` skips it.
+
 Run `aspc init` again whenever you change `repo.aspc`. Hook settings that
 aren't aspc's are kept.
 

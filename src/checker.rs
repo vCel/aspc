@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::cell::OnceCell;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Violation {
     pub file: String,
     pub line: usize,
@@ -784,7 +784,7 @@ fn name_excepted(u: &Unless, name: &str) -> bool {
 /// Every violation, leaving out those recorded in `.aspc/baseline` and those
 /// allowed by an `aspc-allow` comment.
 pub fn run_check(spec: &Spec, root: &Path) -> Result<Vec<Violation>, String> {
-    Ok(run_check_report(spec, root)?.violations)
+    Ok(run_check_report(spec, root, false)?.violations)
 }
 
 pub struct CheckReport {
@@ -795,9 +795,11 @@ pub struct CheckReport {
     pub fixed: usize,
 }
 
-pub fn run_check_report(spec: &Spec, root: &Path) -> Result<CheckReport, String> {
+/// With `cache`, files that haven't changed since the last cached run reuse
+/// their results from `.aspc/cache` (see `cache.rs`). `aspc check` uses it.
+pub fn run_check_report(spec: &Spec, root: &Path, cache: bool) -> Result<CheckReport, String> {
     let (exceptions, all): (Vec<Violation>, Vec<Violation>) =
-        run_check_raw(spec, root)?.into_iter().partition(|v| v.allowed.is_some());
+        run_check_all(spec, root, cache)?.into_iter().partition(|v| v.allowed.is_some());
     let mut base = load_baseline(root)?;
     let violations = apply_baseline(all, &mut base);
     Ok(CheckReport { violations, exceptions, fixed: base.values().sum() })
@@ -805,7 +807,11 @@ pub fn run_check_report(spec: &Spec, root: &Path) -> Result<CheckReport, String>
 
 /// Every violation, baseline or not. `aspc baseline` records these.
 pub fn run_check_raw(spec: &Spec, root: &Path) -> Result<Vec<Violation>, String> {
-    run_check_with(spec, root, &load_lockfile(root), None)
+    run_check_all(spec, root, false)
+}
+
+fn run_check_all(spec: &Spec, root: &Path, cache: bool) -> Result<Vec<Violation>, String> {
+    run_check_inner(spec, root, &load_lockfile(root), None, cache)
 }
 
 /// Checks only `only` (root-relative paths). Used by the `write` hook's `load`,
@@ -928,6 +934,21 @@ pub fn run_check_with(
     locks: &LockState,
     only: Option<&HashSet<String>>,
 ) -> Result<Vec<Violation>, String> {
+    run_check_inner(spec, root, locks, only, false)
+}
+
+/// One file's violations, its `lock` keys, the layers it is in, and what to
+/// cache for it.
+type FileResult = (Vec<Violation>, Vec<String>, Vec<usize>, Option<crate::cache::Entry>);
+
+fn run_check_inner(
+    spec: &Spec,
+    root: &Path,
+    locks: &LockState,
+    only: Option<&HashSet<String>>,
+    use_cache: bool,
+) -> Result<Vec<Violation>, String> {
+    let use_cache = use_cache && only.is_none();
     let layers = compile_layers(spec)?;
     let resolver = Resolver::new(root);
     let ctx = CheckCtx { layers: &layers, resolver: &resolver, locks };
@@ -972,7 +993,26 @@ pub fn run_check_with(
                 .chain(l.layer.limits.iter().filter_map(|x| x.id.clone()))
         })
         .collect();
-    let per_file: Vec<(Vec<Violation>, Vec<String>, Vec<usize>)> = files
+    // Everything a cached result can depend on beyond its own file.
+    let cache_key = use_cache.then(|| {
+        let spec_text = format!("{spec:?}");
+        let lock_raw = fs::read(lock_path(root)).unwrap_or_default();
+        let mut list = String::new();
+        let mut configs = Vec::new();
+        for (path, rel) in &files {
+            list.push_str(rel);
+            list.push('\n');
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            if matches!(name, "tsconfig.json" | "jsconfig.json" | "Cargo.toml") {
+                configs.extend_from_slice(rel.as_bytes());
+                configs.extend_from_slice(&fs::read(path).unwrap_or_default());
+            }
+        }
+        crate::cache::key([spec_text.as_bytes(), &lock_raw, list.as_bytes(), &configs])
+    });
+    let cached = cache_key.map(|k| crate::cache::load(root, k)).unwrap_or_default();
+
+    let per_file: Vec<FileResult> = files
         .par_iter()
         .map(|(path, rel)| {
             let matching: Vec<usize> = layers
@@ -984,11 +1024,17 @@ pub fn run_check_with(
             let mut vs = Vec::new();
             let mut keys = Vec::new();
             if matching.is_empty() {
-                return (vs, keys, matching);
+                return (vs, keys, matching, None);
             }
             let Ok(content) = fs::read_to_string(path) else {
-                return (vs, keys, matching); // binary or unreadable
+                return (vs, keys, matching, None); // binary or unreadable
             };
+            let hash = use_cache.then(|| crate::cache::hash(content.as_bytes()));
+            if let (Some(h), Some(hit)) = (hash, cached.get(rel))
+                && hit.hash == h
+            {
+                return (hit.violations.clone(), hit.lock_keys.clone(), matching, Some(hit.clone()));
+            }
             for &i in &matching {
                 check_file(&layers[i], &ctx, rel, &content, &mut vs, &mut keys);
             }
@@ -1005,13 +1051,27 @@ pub fn run_check_with(
                     allowed: None,
                 });
             }
-            (vs, keys, matching)
+            let entry = hash.map(|hash| crate::cache::Entry {
+                hash,
+                violations: vs.clone(),
+                lock_keys: keys.clone(),
+            });
+            (vs, keys, matching, entry)
         })
         .collect();
 
+    if let Some(k) = cache_key {
+        let entries = files
+            .iter()
+            .zip(&per_file)
+            .filter_map(|((_, rel), r)| Some((rel.clone(), r.3.clone()?)))
+            .collect();
+        crate::cache::save(root, k, entries);
+    }
+
     let mut seen_keys = HashSet::new();
     let mut layer_hit = vec![false; layers.len()];
-    for (vs, keys, matching) in per_file {
+    for (vs, keys, matching, _) in per_file {
         all.extend(vs);
         seen_keys.extend(keys);
         for i in matching {
@@ -1484,6 +1544,63 @@ mod tests {
     }
 
     #[test]
+    fn check_cache_reuses_unchanged_files_and_drops_on_any_input_change() {
+        let root = tmpdir("cache");
+        let spec = parse_spec(
+            "layer ui src/ui/**:\n  !ast <button -> ui/Button\nlayer app src/app/**:\n  uses ui\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        let cached = |root: &Path| {
+            let mut v: Vec<String> =
+                run_check_report(&spec, root, true).unwrap().violations.iter().map(|v| v.render()).collect();
+            v.sort();
+            v
+        };
+        let fresh = |root: &Path| {
+            let mut v: Vec<String> = run_check(&spec, root).unwrap().iter().map(|v| v.render()).collect();
+            v.sort();
+            v
+        };
+        write(&root, "src/ui/a.tsx", "export const A = () => <button/>;\n");
+        write(&root, "src/app/b.ts", "import { A } from '../ui/a';\n");
+        let first = cached(&root);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(root.join(".aspc/cache/check.json").is_file());
+        assert_eq!(fs::read_to_string(root.join(".aspc/cache/.gitignore")).unwrap().lines().last(), Some("*"));
+
+        // A hit gives the same answer; a planted wrong entry shows it was read.
+        assert_eq!(cached(&root), first);
+        let path = root.join(".aspc/cache/check.json");
+        let planted = fs::read_to_string(&path).unwrap().replace("ui/Button", "ui/Planted");
+        fs::write(&path, &planted).unwrap();
+        assert!(cached(&root)[0].contains("ui/Planted"));
+
+        // Changing the file, the spec's file list or the lockfile each check again.
+        write(&root, "src/ui/a.tsx", "export const A = () => <button/>;\nexport const B = () => <button/>;\n");
+        assert_eq!(cached(&root), fresh(&root));
+        assert_eq!(cached(&root).len(), 2);
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace("ui/Button", "ui/Planted")).unwrap();
+        write(&root, "src/ui/c.ts", "export const C = 1;\n");
+        assert_eq!(cached(&root), fresh(&root));
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace("ui/Button", "ui/Planted")).unwrap();
+        write(&root, ".aspc/.lock", "{}");
+        assert_eq!(cached(&root), fresh(&root));
+
+        // Moving a file changes the file list, so `uses` results are worked out again.
+        fs::rename(root.join("src/app/b.ts"), root.join("src/ui/b.ts")).unwrap();
+        assert_eq!(cached(&root), fresh(&root));
+
+        // A damaged cache is ignored, and the cache folder is never checked as source.
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(cached(&root), fresh(&root));
+        let all = parse_spec("layer all **:\n  !regex Planted -> x\n", "repo.aspc").unwrap();
+        fs::write(&path, &planted).unwrap();
+        assert!(run_check(&all, &root).unwrap().iter().all(|v| !v.file.starts_with(".aspc/cache")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn styled_lines_match_plain_lines_once_colours_are_taken_out() {
         let strip = |s: &str| Regex::new(r"\x1b\[[0-9;]*m").unwrap().replace_all(s, "").to_string();
         let mut v = Violation {
@@ -1600,7 +1717,7 @@ mod tests {
              // aspc-allow few-params: matches the callback signature\n\
              export function f(a, b) { return a + b; }\n",
         );
-        let r = run_check_report(&spec, &root).unwrap();
+        let r = run_check_report(&spec, &root, false).unwrap();
         let rendered: Vec<String> = r.violations.iter().map(|v| v.render()).collect();
         // Line 2 is allowed; line 3 has no reason; dialog has no id; raw-dialog is unknown.
         assert_eq!(r.exceptions.len(), 2, "{:?}", r.exceptions);
@@ -1647,7 +1764,7 @@ mod tests {
 
         // Fixing b leaves a stale entry; prune removes it and never adds the new break.
         write(&root, "src/b.tsx", "export const B = 1;\n");
-        assert_eq!(run_check_report(&spec, &root).unwrap().fixed, 1);
+        assert_eq!(run_check_report(&spec, &root, false).unwrap().fixed, 1);
         assert_eq!(prune_baseline(&spec, &root).unwrap(), (1, 1));
         assert_eq!(run_check(&spec, &root).unwrap().len(), 1);
 

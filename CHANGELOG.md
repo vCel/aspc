@@ -1,6 +1,13 @@
 # Unreleased
 
 ## Added
+- `aspc check` keeps each file's results in `.aspc/cache/check.json` and
+  reuses them for files whose contents haven't changed: 12 ms instead of
+  154 ms on 3,000 files when nothing or one file changed. The whole cache is
+  dropped when the aspc version, the spec, the lockfile, the list of files
+  or a `tsconfig.json`, `jsconfig.json` or `Cargo.toml` changes. The folder
+  ignores itself in git. `--no-cache` checks every file; `diff`, `baseline`,
+  the hooks and MCP never use the cache.
 - Colour in the terminal for `check`, `diff`, `check --exceptions` and error
   and note labels. Only when printing to a terminal; `--color auto|always|never`
   and `NO_COLOR` / `CLICOLOR_FORCE` change that. Hook, MCP and agent output
