@@ -109,6 +109,11 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // Without these flags a FIFO swapped in could block the open, so on a
+        // target where they aren't known, run without the cache instead.
+        if NOFOLLOW == 0 || NONBLOCK == 0 {
+            return None;
+        }
         // Don't follow a link at `check.json`, and don't wait on a FIFO.
         opts.custom_flags(NOFOLLOW | NONBLOCK);
     }
@@ -124,8 +129,7 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
 }
 
 // `O_NOFOLLOW` and `O_NONBLOCK`, which std doesn't name. Where the values
-// aren't listed here they are 0: the open may then follow a link or wait on a
-// FIFO, but the checks on the open file still refuse anything but a plain file.
+// aren't listed here they are 0, and `check` runs without the cache there.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
