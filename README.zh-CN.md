@@ -196,7 +196,7 @@ config:
 
 因此，对于小型规范，始终加载的规则大小大致相同；对于较大的规范，则约小 13%。这些是字符数和单词数；没有运行分词器，而 token 数因模型而异。更大的节省来自智能体无需预先读取的内容：像示例 7 的 FFI 指南这样的说明，只有当智能体打开匹配的文件时才会加入；规则由钩子强制执行，而不是在文字中反复叙述。
 
-**二进制文件。** `aspc` 的 release 构建为 10.6 MB，去除符号后为 9.2 MB，内置了 TypeScript、JavaScript、Python 和 Rust 的 tree-sitter 语法。
+**二进制文件。** `aspc` 的 release 构建为 8.6 MB，内置了 TypeScript、JavaScript、Python 和 Rust 的 tree-sitter 语法。它使用链接时优化构建，并去除了调试符号（见 Cargo.toml 中的 `[profile.release]`）。
 
 <a id="docs"></a>
 ## 文档

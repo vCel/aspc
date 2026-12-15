@@ -196,7 +196,7 @@ hook 會在每次工具呼叫與編輯時執行，因此在大多數儲存庫中
 
 所以，對小型規格來說，一律會載入的規則大小差不多；對較大的規格則約小 13%。這些是字元數與詞數；沒有實際跑過分詞器（tokenizer），而 token 數會因模型而異。更大的節省在於代理不必一開始就讀的內容：像範例 7 的 FFI 指南這類說明，只有在代理開啟相符的檔案時才會加入，而規則是由 hook 強制執行，不必在文字中一再重複。
 
-**執行檔。** `aspc` 的 release 建置為 10.6 MB，strip 後為 9.2 MB，內建 TypeScript、JavaScript、Python 與 Rust 的 tree-sitter 文法。
+**執行檔。** `aspc` 的 release 建置為 8.6 MB，內建 TypeScript、JavaScript、Python 與 Rust 的 tree-sitter 文法。它以連結時最佳化建置，並移除了除錯符號（見 Cargo.toml 中的 `[profile.release]`）。
 
 <a id="docs"></a>
 ## 文件

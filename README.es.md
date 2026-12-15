@@ -234,8 +234,10 @@ el agente no lee de entrada: notas como la guía de FFI del ejemplo 7 se añaden
 solo cuando el agente abre un archivo que coincide, y las reglas las hacen cumplir los
 hooks en lugar de repetirse en prosa.
 
-**Binario.** La compilación release de `aspc` ocupa 10.6 MB, o 9.2 MB sin símbolos, con
-las gramáticas de tree-sitter para TypeScript, JavaScript, Python y Rust incluidas.
+**Binario.** La compilación release de `aspc` ocupa 8.6 MB, con las gramáticas de
+tree-sitter para TypeScript, JavaScript, Python y Rust incluidas. Se compila con
+optimización en tiempo de enlace y sin símbolos de depuración (consulta
+`[profile.release]` en Cargo.toml).
 
 <a id="docs"></a>
 ## Documentación

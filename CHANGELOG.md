@@ -5,6 +5,9 @@
   `docs/EXAMPLES.md` in Simplified Chinese, Traditional Chinese, Japanese,
   Spanish and Brazilian Portuguese (`README.<lang>.md`, `docs/<lang>/`), with
   a language switcher at the top of every page. English stays the reference.
+- Release builds use link-time optimization, one codegen unit and strip
+  debug symbols: the binary goes from 10.8 MB to 8.6 MB and `check` is a
+  little faster. A release build takes about twice as long.
 - Colour in the terminal for `check`, `diff`, `check --exceptions` and error
   and note labels. Only when printing to a terminal; `--color auto|always|never`
   and `NO_COLOR` / `CLICOLOR_FORCE` change that. Hook, MCP and agent output

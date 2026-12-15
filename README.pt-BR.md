@@ -239,9 +239,10 @@ antemão: notas como o guia de FFI do exemplo 7 só são adicionadas quando o
 agente abre um arquivo correspondente, e as regras são aplicadas pelos hooks em
 vez de repetidas em texto.
 
-**Binário.** O build de release do `aspc` tem 10.6 MB, ou 9.2 MB sem símbolos
-(stripped), com as gramáticas do tree-sitter para TypeScript, JavaScript,
-Python e Rust embutidas.
+**Binário.** O build de release do `aspc` tem 8.6 MB, com as gramáticas do
+tree-sitter para TypeScript, JavaScript, Python e Rust embutidas. Ele é
+compilado com otimização em tempo de link e sem símbolos de depuração (veja
+`[profile.release]` no Cargo.toml).
 
 <a id="docs"></a>
 ## Documentação
