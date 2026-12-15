@@ -101,26 +101,44 @@ pub fn load(root: &Path, key: u64) -> HashMap<String, Entry> {
 }
 
 /// Reads `path` only if it is a regular file of at most [`MAX_BYTES`]. The file
-/// is opened once and every check is made on that open file, so swapping it for
-/// a link or a FIFO after a check can't redirect or block the read.
+/// is opened once and checked as opened, and it must be the same file that was
+/// checked before the open, so swapping in a link or a FIFO can't redirect or
+/// block the read.
 fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    let before = fs::symlink_metadata(path).ok()?;
+    if !before.file_type().is_file() {
+        return None;
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Without these flags a FIFO swapped in could block the open, so on a
-        // target where they aren't known, run without the cache instead.
-        if NOFOLLOW == 0 || NONBLOCK == 0 {
-            return None;
-        }
-        // Don't follow a link at `check.json`, and don't wait on a FIFO.
-        opts.custom_flags(NOFOLLOW | NONBLOCK);
+        // Don't follow a link at `check.json`, and don't wait on a FIFO. Where
+        // the flags aren't known a FIFO swapped in could block the open, so
+        // `check` runs without the cache there.
+        let (nofollow, nonblock) = OPEN_FLAGS?;
+        opts.custom_flags(nofollow | nonblock);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, not its target, so
+        // the check below sees a link and refuses it.
+        opts.custom_flags(0x0020_0000);
     }
     let f = opts.open(path).ok()?;
     let m = f.metadata().ok()?;
     if !m.file_type().is_file() || m.len() > MAX_BYTES {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The open file must be the one checked above, whatever the flags did.
+        if (m.dev(), m.ino()) != (before.dev(), before.ino()) {
+            return None;
+        }
     }
     let mut raw = Vec::new();
     // Read one byte past the limit, so a file that grew after the check is caught.
@@ -128,68 +146,34 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
     (raw.len() as u64 <= MAX_BYTES).then_some(raw)
 }
 
-// `O_NOFOLLOW` and `O_NONBLOCK`, which std doesn't name. Where the values
-// aren't listed here they are 0, and `check` runs without the cache there.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
-))]
-const NOFOLLOW: i32 = 0o400000;
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
-))]
-const NONBLOCK: i32 = 0o4000;
-#[cfg(any(
+/// `(O_NOFOLLOW, O_NONBLOCK)`, which std doesn't name, on the targets where
+/// their values are known. Elsewhere `None`, and `check` runs without the cache.
+#[cfg(unix)]
+const OPEN_FLAGS: Option<(i32, i32)> = if cfg!(any(target_os = "linux", target_os = "android")) {
+    if cfg!(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")) {
+        Some((0o400000, 0o4000))
+    } else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+        Some((0o100000, 0o4000))
+    } else {
+        None
+    }
+} else if cfg!(any(
     target_os = "macos",
     target_os = "ios",
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd",
     target_os = "dragonfly"
-))]
-const NOFOLLOW: i32 = 0x100;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const NONBLOCK: i32 = 0x4;
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-const NOFOLLOW: i32 = 0;
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-const NONBLOCK: i32 = 0;
+)) {
+    Some((0x100, 0x4))
+} else {
+    None
+};
+
+/// Whether [`load`] reads the cache on this target; tests that expect a cache
+/// hit check it first.
+#[cfg(test)]
+const READS: bool = cfg!(not(unix)) || OPEN_FLAGS.is_some();
 
 /// Checks that `.aspc` and `.aspc/cache` are real directories, not links, and
 /// with `create` makes the ones that are missing. A link in either place could
@@ -287,7 +271,7 @@ mod tests {
     fn save_then_load() {
         let root = tmp_root("roundtrip");
         save(&root, 7, entry());
-        assert_eq!(load(&root, 7).len(), 1);
+        assert_eq!(load(&root, 7).len(), usize::from(READS));
         assert!(load(&root, 8).is_empty());
         assert!(dir(&root).join(".gitignore").is_file());
         // No temporary files are left behind.
@@ -333,7 +317,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         // `check.json` was replaced by a real file, not written through.
         assert!(fs::symlink_metadata(file(&root)).unwrap().file_type().is_file());
-        assert_eq!(load(&root, 7).len(), 1);
+        assert_eq!(load(&root, 7).len(), usize::from(READS));
         for d in [root, outside] {
             fs::remove_dir_all(d).unwrap();
         }
