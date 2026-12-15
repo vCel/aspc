@@ -18,7 +18,7 @@ use crate::checker::Violation;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,17 +93,99 @@ pub fn load(root: &Path, key: u64) -> HashMap<String, Entry> {
     if !real_dirs(root, false) {
         return HashMap::new();
     }
-    let path = file(root);
-    match fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_file() && m.len() <= MAX_BYTES => {}
-        _ => return HashMap::new(),
-    }
-    let Ok(raw) = fs::read(&path) else { return HashMap::new() };
+    let Some(raw) = read_regular(&file(root)) else { return HashMap::new() };
     match serde_json::from_slice::<OnDisk>(&raw) {
         Ok(d) if d.format == FORMAT && d.key == format!("{key:016x}") => d.files,
         _ => HashMap::new(),
     }
 }
+
+/// Reads `path` only if it is a regular file of at most [`MAX_BYTES`]. The file
+/// is opened once and every check is made on that open file, so swapping it for
+/// a link or a FIFO after a check can't redirect or block the read.
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Don't follow a link at `check.json`, and don't wait on a FIFO.
+        opts.custom_flags(NOFOLLOW | NONBLOCK);
+    }
+    let f = opts.open(path).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.file_type().is_file() || m.len() > MAX_BYTES {
+        return None;
+    }
+    let mut raw = Vec::new();
+    // Read one byte past the limit, so a file that grew after the check is caught.
+    f.take(MAX_BYTES + 1).read_to_end(&mut raw).ok()?;
+    (raw.len() as u64 <= MAX_BYTES).then_some(raw)
+}
+
+// `O_NOFOLLOW` and `O_NONBLOCK`, which std doesn't name. Where the values
+// aren't listed here they are 0: the open may then follow a link or wait on a
+// FIFO, but the checks on the open file still refuse anything but a plain file.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+))]
+const NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+))]
+const NONBLOCK: i32 = 0o4000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const NOFOLLOW: i32 = 0x100;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const NONBLOCK: i32 = 0x4;
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const NOFOLLOW: i32 = 0;
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const NONBLOCK: i32 = 0;
 
 /// Checks that `.aspc` and `.aspc/cache` are real directories, not links, and
 /// with `create` makes the ones that are missing. A link in either place could
@@ -262,6 +344,19 @@ mod tests {
         let real = dir(&root).join("real.json");
         fs::rename(file(&root), &real).unwrap();
         symlink(&real, file(&root)).unwrap();
+        assert!(load(&root, 7).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn fifo_cache_file_does_not_block() {
+        let root = tmp_root("fifo");
+        fs::create_dir_all(dir(&root)).unwrap();
+        let ok = std::process::Command::new("mkfifo").arg(file(&root)).status();
+        if !ok.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here; nothing to test
+        }
+        // With no writer, a blocking open would hang this test.
         assert!(load(&root, 7).is_empty());
         fs::remove_dir_all(&root).unwrap();
     }

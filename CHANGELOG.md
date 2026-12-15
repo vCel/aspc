@@ -79,8 +79,9 @@
   The temporary file and `.gitignore` are created only when nothing is there
   yet, so a planted link at either path is never followed, and `check.json`
   is replaced by a rename rather than written in place. The cache is read
-  only from a regular file of at most 256 MiB, so a link, FIFO or device
-  there can't redirect or block `check`.
+  only from a regular file of at most 256 MiB, checked on the file once it
+  is open, so a link, FIFO or device there, even one swapped in mid-run,
+  can't redirect or block `check`.
 
 # aspc 0.13.0
 
