@@ -120,6 +120,17 @@ impl Lang {
 /// binary doesn't have it.
 static MISSING: AtomicU8 = AtomicU8::new(0);
 
+/// Records that a checked file needed `lang`'s grammar and this binary
+/// doesn't have it. Only real checks call this, not self-test examples or a
+/// parse whose tree no rule reads.
+pub fn note_missing(lang: Lang) {
+    if lang.missing_grammar().is_some()
+        && let Some(i) = lang.grammar_index()
+    {
+        MISSING.fetch_or(1 << i, Ordering::Relaxed);
+    }
+}
+
 /// Grammars that files needed since the program started but that aren't
 /// built in, as (name, feature).
 pub fn missing_grammars() -> Vec<(&'static str, &'static str)> {
@@ -155,11 +166,6 @@ pub struct Source<'a> {
 impl<'a> Source<'a> {
     pub fn parse(text: &'a str, lang: Lang) -> Self {
         let grammar = lang.grammar();
-        if grammar.is_none()
-            && let Some(i) = lang.grammar_index()
-        {
-            MISSING.fetch_or(1 << i, Ordering::Relaxed);
-        }
         let tree = grammar.and_then(|g| {
             let mut p = Parser::new();
             p.set_language(&g).ok()?;
@@ -851,6 +857,8 @@ mod tests {
         let found: Vec<_> = imports(&s).into_iter().map(|r| r.target).collect();
         assert_eq!(found, vec![Some("requests".to_string())]);
         assert!(functions(&s).is_empty());
+        // Parsing alone records nothing; a check that needs the tree does.
+        note_missing(Lang::Python);
         assert!(missing_grammars().contains(&("Python", "lang-python")));
     }
 

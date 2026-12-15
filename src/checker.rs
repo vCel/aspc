@@ -547,15 +547,18 @@ pub fn run_self_tests(layer: &Layer) -> Result<(), String> {
                     if ex.fails { "fails" } else { "passes" }
                 )
             })?;
-            let mut out = Vec::new();
-            let mut keys = Vec::new();
-            check_file(&cl, &ctx, &format!("aspc-example.{ext}"), &ex.code, &mut out, &mut keys);
+            let rel = format!("aspc-example.{ext}");
             // Without the grammar the example can't be judged: the text fallback
             // may disagree with a full build, and the missing-grammar break would
-            // count as a match. A full build still runs it.
-            if out.iter().any(is_missing_grammar) {
+            // count as a match. Skip it before checking, so it isn't recorded as a
+            // missing grammar either. A full build still runs it.
+            let lang = Lang::of(&rel);
+            if lang.missing_grammar().is_some() && needs_tree(&cl, lang, &rel) {
                 continue;
             }
+            let mut out = Vec::new();
+            let mut keys = Vec::new();
+            check_file(&cl, &ctx, &rel, &ex.code, &mut out, &mut keys);
             match (ex.fails, out.first()) {
                 (true, None) => {
                     return Err(format!("{at}: self-test failed: this `fails` example doesn't break `{text}`, so the rule may match nothing"))
@@ -583,6 +586,21 @@ struct CheckCtx<'a, 'l> {
     layers: &'a [CompiledLayer<'l>],
     resolver: &'a Resolver,
     locks: &'a LockState,
+}
+
+/// True when checking `rel` against this layer reads the syntax tree: an
+/// import or `uses` rule, an `!ast` pattern that isn't plain text, or a
+/// function limit that applies to the file. Without the grammar, those results
+/// would differ from a full build's.
+fn needs_tree(cl: &CompiledLayer, lang: Lang, rel: &str) -> bool {
+    let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    cl.rules.iter().any(|cr| match cr {
+        CompiledRule::Import { .. } | CompiledRule::Uses { .. } => true,
+        CompiledRule::Ast { pats, .. } => pats.iter().any(|(_, p)| p.uses_tree(lang)),
+        _ => false,
+    }) || cl.layer.limits.iter().any(|l| {
+        matches!(l.target, LimitTarget::Functions) && l.cond.applies(&ext) && !path_excepted(&l.unless, rel)
+    })
 }
 
 fn check_file(cl: &CompiledLayer, ctx: &CheckCtx, rel: &str, content: &str, out: &mut Vec<Violation>, seen_keys: &mut Vec<String>) {
@@ -730,20 +748,10 @@ fn check_file(cl: &CompiledLayer, ctx: &CheckCtx, rel: &str, content: &str, out:
     }
 
     let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    // A function limit needs the grammar too, even when no rule parsed the file.
-    let needs_functions = cl.layer.limits.iter().any(|l| {
-        matches!(l.target, LimitTarget::Functions) && l.cond.applies(&ext) && !path_excepted(&l.unless, rel)
-    });
-    // Only rules that read the syntax tree count: imports, `uses`, and `!ast`
-    // patterns that aren't plain text. Their results would differ in a full build.
-    let needs_tree = cl.rules.iter().any(|cr| match cr {
-        CompiledRule::Import { .. } | CompiledRule::Uses { .. } => true,
-        CompiledRule::Ast { pats, .. } => pats.iter().any(|(_, p)| p.uses_tree(lang)),
-        _ => false,
-    });
     if let Some((name, feature)) = lang.missing_grammar()
-        && (needs_functions || needs_tree)
+        && needs_tree(cl, lang, rel)
     {
+        syntax::note_missing(lang);
         *current_id.borrow_mut() = None;
         push(1, missing_grammar_rule(name, feature), &None);
     }
@@ -1553,6 +1561,7 @@ mod tests {
         } else {
             // b.py is parsed for the import rule too; c.py only gets a text rule.
             assert_eq!(missing, vec!["app/a.py", "app/b.py"], "{vs:?}");
+            assert!(syntax::missing_grammars().contains(&("Python", "lang-python")));
             let err = record_baseline(&spec, &root).unwrap_err();
             assert!(err.contains("--features lang-python"), "{err}");
             assert!(!root.join(".aspc/baseline").exists());
