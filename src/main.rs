@@ -183,13 +183,17 @@ fn error_label(label: &str) -> String {
 
 /// `note:` in bold cyan.
 /// Says which grammars files needed that this binary was built without.
-fn note_missing_grammars() {
-    for (name, feature) in syntax::missing_grammars() {
+/// Returns true when there was one, so `diff` can fail: it compares two runs of
+/// the same build, which would hide the per-file break that `check` reports.
+fn report_missing_grammars() -> bool {
+    let missing = syntax::missing_grammars();
+    for (name, feature) in &missing {
         anstream::eprintln!(
-            "{} this aspc was built without the {name} grammar, so {name} files were checked by text matching and `limit functions` skipped them; rebuild with `--features {feature}` to parse them",
-            note_label()
+            "{} this aspc was built without the {name} grammar, so it can't check {name} files fully; rebuild with `--features {feature}`",
+            error_label("error:")
         );
     }
+    !missing.is_empty()
 }
 
 fn note_label() -> String {
@@ -258,7 +262,6 @@ fn main() -> ExitCode {
                 Err(c) => return c,
             };
             let report = checker::run_check_report(&spec, &root);
-            note_missing_grammars();
             match report {
                 Ok(checker::CheckReport { violations: vs, exceptions: ex, fixed }) => {
                     if exceptions {
@@ -322,9 +325,9 @@ fn main() -> ExitCode {
                 allow_exceptions,
             };
             let diff = checker::run_diff(&cli.spec, &root, &opts);
-            note_missing_grammars();
+            let missing = diff.is_ok() && report_missing_grammars();
             match diff {
-                Ok(vs) if vs.is_empty() => ExitCode::SUCCESS,
+                Ok(vs) if vs.is_empty() && !missing => ExitCode::SUCCESS,
                 Ok(vs) => {
                     print_violations(&vs);
                     ExitCode::from(1)

@@ -724,6 +724,16 @@ fn check_file(cl: &CompiledLayer, ctx: &CheckCtx, rel: &str, content: &str, out:
     }
 
     let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    // A function limit needs the grammar too, even when no rule parsed the file.
+    let needs_functions = cl.layer.limits.iter().any(|l| {
+        matches!(l.target, LimitTarget::Functions) && l.cond.applies(&ext) && !path_excepted(&l.unless, rel)
+    });
+    if let Some((name, feature)) = lang.missing_grammar()
+        && (needs_functions || parsed.get().is_some())
+    {
+        *current_id.borrow_mut() = None;
+        push(1, missing_grammar_rule(name, feature), &None);
+    }
     for limit in &cl.layer.limits {
         if !limit.cond.applies(&ext) || path_excepted(&limit.unless, rel) {
             continue;
@@ -893,8 +903,31 @@ fn write_baseline(root: &Path, keys: &[String]) -> Result<(), String> {
 }
 
 /// Records every current violation. Returns how many.
+/// The rule text for a file whose grammar this binary leaves out.
+fn missing_grammar_rule(name: &str, feature: &str) -> String {
+    format!("{MISSING_GRAMMAR} {name} grammar, which this aspc build leaves out; rebuild with `--features {feature}`")
+}
+
+const MISSING_GRAMMAR: &str = "needs the";
+
+/// True for the break that [`missing_grammar_rule`] makes.
+pub fn is_missing_grammar(v: &Violation) -> bool {
+    v.id.is_none() && v.rule.starts_with(MISSING_GRAMMAR) && v.rule.contains("grammar, which this aspc build leaves out")
+}
+
+/// A baseline written by a build without some grammars would record breaks
+/// that a full build sees differently, so it isn't written.
+fn refuse_missing_grammars(vs: &[Violation]) -> Result<(), String> {
+    match vs.iter().find(|v| is_missing_grammar(v)) {
+        Some(v) => Err(format!("{}: {}; the baseline was not changed", v.file, v.rule)),
+        None => Ok(()),
+    }
+}
+
 pub fn record_baseline(spec: &Spec, root: &Path) -> Result<usize, String> {
-    let keys: Vec<String> = run_check_raw(spec, root)?
+    let vs = run_check_raw(spec, root)?;
+    refuse_missing_grammars(&vs)?;
+    let keys: Vec<String> = vs
         .iter()
         .filter(|v| v.allowed.is_none())
         .map(baseline_key)
@@ -908,7 +941,9 @@ pub fn prune_baseline(spec: &Spec, root: &Path) -> Result<(usize, usize), String
     let mut base = load_baseline(root)?;
     let before: usize = base.values().sum();
     let mut keep = Vec::new();
-    for v in run_check_raw(spec, root)?.into_iter().filter(|v| v.allowed.is_none()) {
+    let vs = run_check_raw(spec, root)?;
+    refuse_missing_grammars(&vs)?;
+    for v in vs.into_iter().filter(|v| v.allowed.is_none()) {
         let k = baseline_key(&v);
         if let Some(n) = base.get_mut(&k)
             && *n > 0 {
@@ -1481,6 +1516,39 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    /// In a build without the Python grammar (`cargo test --no-default-features
+    /// missing_grammar`), a file that needs it fails `check` and `baseline`
+    /// refuses to record; in a full build nothing changes.
+    #[test]
+    fn missing_grammar_fails_check_and_baseline() {
+        let root = tmpdir("missing-grammar");
+        write(&root, "app/a.py", "import requests\n");
+        write(&root, "app/b.py", "x = 1\n");
+        write(&root, "notes/c.py", "import requests\n");
+        let spec = parse_spec(
+            "layer app app/**:\n  !import requests\nlayer notes notes/**:\n  !regex TODO\n",
+            "repo.aspc",
+        )
+        .unwrap();
+        let vs = run_check_raw(&spec, &root).unwrap();
+        let missing: Vec<&str> = vs.iter().filter(|v| is_missing_grammar(v)).map(|v| v.file.as_str()).collect();
+        if cfg!(feature = "lang-python") {
+            assert!(missing.is_empty(), "{vs:?}");
+            assert!(record_baseline(&spec, &root).is_ok());
+        } else {
+            // b.py is parsed for the import rule too; c.py only gets a text rule.
+            assert_eq!(missing, vec!["app/a.py", "app/b.py"], "{vs:?}");
+            let err = record_baseline(&spec, &root).unwrap_err();
+            assert!(err.contains("--features lang-python"), "{err}");
+            assert!(!root.join(".aspc/baseline").exists());
+        }
+
+        // A function limit needs the grammar even with no rule that parses.
+        let limits = parse_spec("layer notes notes/**:\n  limit functions:\n    lines: 40\n", "repo.aspc").unwrap();
+        let n = run_check_raw(&limits, &root).unwrap().iter().filter(|v| is_missing_grammar(v)).count();
+        assert_eq!(n, if cfg!(feature = "lang-python") { 0 } else { 1 });
     }
 
     #[test]

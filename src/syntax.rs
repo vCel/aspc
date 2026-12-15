@@ -107,6 +107,15 @@ pub const GRAMMARS: [(&str, &str, bool); 4] = [
     ("Python", "lang-python", cfg!(feature = "lang-python")),
 ];
 
+impl Lang {
+    /// The grammar this file needs when this binary was built without it, as
+    /// (name, feature), or `None` when it is built in or the file needs none.
+    pub fn missing_grammar(self) -> Option<(&'static str, &'static str)> {
+        let (name, feature, have) = GRAMMARS[self.grammar_index()?];
+        (!have).then_some((name, feature))
+    }
+}
+
 /// One bit per entry of [`GRAMMARS`]: a file needed that grammar and this
 /// binary doesn't have it.
 static MISSING: AtomicU8 = AtomicU8::new(0);

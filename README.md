@@ -225,7 +225,8 @@ grammars for TypeScript, JavaScript, Python and Rust built in. It is built
 with link-time optimization and stripped of debug symbols (see
 `[profile.release]` in Cargo.toml). Each grammar is a Cargo feature, so you
 can leave out the languages you don't use: with only TypeScript it is 6.7 MB,
-and with none it is 3.7 MB (see
+and with none it is 3.7 MB. A file in a left-out language fails `check`
+instead of passing unchecked (see
 [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md#1-install-aspc)).
 
 ## Docs

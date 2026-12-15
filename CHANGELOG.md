@@ -4,9 +4,11 @@
 - Each language grammar is a Cargo feature (`lang-ts`, `lang-js`,
   `lang-python`, `lang-rust`; all on by default), so a build can leave out
   languages it doesn't need: 8.6 MB with all four, 6.7 MB with only
-  TypeScript, 3.7 MB with none. Files in a left-out language are checked by
-  text matching and `limit functions` skips them; `check` and `diff` say so
-  in a note. `aspc --version` lists the grammars a build has.
+  TypeScript, 3.7 MB with none. A file in a left-out language fails `check`,
+  `diff` and the hooks when a rule or `limit functions` needs to parse it,
+  and `aspc baseline` won't record or prune while one does, so a smaller
+  build can't pass where a full build would fail. `aspc --version` lists the
+  grammars a build has.
 - Release builds use link-time optimization, one codegen unit and strip
   debug symbols: the binary goes from 10.8 MB to 8.6 MB and `check` is a
   little faster. A release build takes about twice as long.
