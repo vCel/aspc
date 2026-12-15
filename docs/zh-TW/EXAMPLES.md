@@ -112,7 +112,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
+    elif /git push.*(--force|\s[\x22\x27]?-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -284,7 +284,7 @@ on write:
 
 - **巢狀規格會被自動找到。** 每個套件的 glob 都相對於它自己的資料夾，它的 hook 也只會針對它自己的檔案執行。
 - **共用規則只寫一次**，並在需要的地方載入。
-- **每個回合結束時執行測試：** 在 `check` 之後，`run test` 會執行 `pnpm -r test`，並把任何失敗告訴代理。
+- **每個回合結束時執行測試：** 在 `check` 之後，`run test` 會執行 `pnpm -r test`，並把任何失敗告訴代理。和 `check` 一樣，它最多只退回代理一次，所以修正不會在這個回合再次測試；請同時在 CI 中執行測試。
 - **一次檢查涵蓋整個儲存庫：**
 
   ```

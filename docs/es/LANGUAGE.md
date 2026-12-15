@@ -627,7 +627,7 @@ Una línea de acción hace una sola cosa. `[a, b]` hace varias.
 | `ask` | Pregunta al usuario antes de que se ejecute la llamada a herramienta. |
 | `allow` | No hace nada; útil como rama explícita. |
 | `exit` | Detiene este hook aquí. |
-| `check` | Ejecuta el `aspc check` completo. En `turn_end` detiene al agente una vez mientras algo falle, y después solo avisa, así que no puede entrar en un bucle. |
+| `check` | Ejecuta el `aspc check` completo. En `turn_end` detiene al agente una vez mientras algo falle, y después deja terminar el turno, así que no puede entrar en un bucle. |
 | `prompt "text"` o `"text"` | Añade un mensaje para el agente. |
 | `inject layer.<name>` | Añade las reglas compiladas de esa capa al contexto del agente. |
 | `inject <snippet>` | Añade un fragmento de texto de `use <file> as <snippet>`. |
@@ -778,8 +778,8 @@ on turn_end:
 - **`on write`**: después de cada edición, el agente recibe las reglas incumplidas de ese
   archivo, con sus correcciones, y nada cuando el archivo está bien.
 - **`on turn_end`**: la primera vez que el agente intenta terminar un turno mientras algo
-  falle, se le devuelve para que lo arregle; después solo avisa, así que no puede
-  entrar en un bucle. Si
+  falle, se le devuelve para que lo arregle; después el turno puede terminar, así que
+  no puede entrar en un bucle. Si
   el repositorio ya tiene infracciones, ejecuta primero `aspc baseline`, o detendrán
   todos los turnos.
 

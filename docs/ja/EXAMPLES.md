@@ -112,7 +112,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
+    elif /git push.*(--force|\s[\x22\x27]?-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -284,7 +284,7 @@ on write:
 
 - **ネストしたスペックは自動的に見つかります。** 各パッケージの glob はそのパッケージ自身のフォルダーからの相対パスで、そのフックはそのパッケージ自身のファイルに対してだけ実行されます。
 - **共有ルールは一度だけ書き**、必要な場所で読み込みます。
-- **テストは各ターンの終わりに実行されます：** `check` の後、`run test` が `pnpm -r test` を実行し、失敗があればエージェントに伝えます。
+- **テストは各ターンの終わりに実行されます：** `check` の後、`run test` が `pnpm -r test` を実行し、失敗があればエージェントに伝えます。`check` と同じく差し戻すのは多くても 1 回なので、そのターンで修正が再テストされることはありません。CI でもテストを実行してください。
 - **1 回のチェックでリポジトリ全体をカバーします：**
 
   ```

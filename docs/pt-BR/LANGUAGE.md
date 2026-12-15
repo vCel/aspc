@@ -656,7 +656,7 @@ Uma linha de ação faz uma coisa. `[a, b]` faz várias.
 | `ask` | Pergunta ao usuário antes de a chamada de ferramenta rodar. |
 | `allow` | Não faz nada; útil como ramo explícito. |
 | `exit` | Encerra este hook aqui. |
-| `check` | Roda o `aspc check` completo. No `turn_end`, interrompe o agente uma vez enquanto algo falhar e depois só avisa, para não entrar em loop. |
+| `check` | Roda o `aspc check` completo. No `turn_end`, interrompe o agente uma vez enquanto algo falhar e depois deixa o turno terminar, para não entrar em loop. |
 | `prompt "text"` ou `"text"` | Adiciona uma mensagem para o agente. |
 | `inject layer.<name>` | Adiciona as regras compiladas dessa camada ao contexto do agente. |
 | `inject <snippet>` | Adiciona um snippet de texto de `use <file> as <snippet>`. |
@@ -811,8 +811,8 @@ on turn_end:
 - **`on write`**: depois de cada edição, o agente recebe as regras violadas
   naquele arquivo, com as correções, e nada quando o arquivo está ok.
 - **`on turn_end`**: na primeira vez que o agente tenta encerrar um turno
-  enquanto algo falhar, ele é mandado de volta para corrigir; depois disso só
-  avisa, então não entra em loop. Se o repositório já tiver violações, rode `aspc baseline` primeiro,
+  enquanto algo falhar, ele é mandado de volta para corrigir; depois disso o
+  turno pode terminar, então não entra em loop. Se o repositório já tiver violações, rode `aspc baseline` primeiro,
   senão elas vão interromper todo turno.
 
 O `aspc init` imprime uma dica quando uma spec com camadas não tem nenhum dos

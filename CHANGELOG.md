@@ -48,10 +48,11 @@
 - Cline: finishing a task (`attempt_completion`) gets `pre_tool` rules and
   `config` asks and denies first, every time, before the once-only end of
   turn check.
-- Docs: the force-push example now also asks on combined flags like `-fu`,
-  the Tauri example runs the tests after edits in `src/state` and `src/ipc`,
-  the monorepo example runs `pnpm -r test` at the end of each turn, and the
-  docs say that `turn_end` sends the agent back once, then only warns.
+- Docs: the force-push example now also asks on combined or quoted flags
+  like `-fu` and `"-f"`, the Tauri example runs the tests after edits in
+  `src/state` and `src/ipc`, the monorepo example runs `pnpm -r test` at the
+  end of each turn, and the docs say that `turn_end` sends the agent back
+  once, then lets the turn end (not every tool shows a warning).
 
 # aspc 0.13.0
 

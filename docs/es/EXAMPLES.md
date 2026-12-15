@@ -127,7 +127,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
+    elif /git push.*(--force|\s[\x22\x27]?-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -322,7 +322,9 @@ on write:
   a su propia carpeta, y sus hooks solo se ejecutan para sus propios archivos.
 - **Las reglas compartidas se escriben una vez** y se cargan donde hacen falta.
 - **Las pruebas se ejecutan al final de cada turno:** después de `check`, `run test` ejecuta
-  `pnpm -r test` e informa al agente de cualquier fallo.
+  `pnpm -r test` e informa al agente de cualquier fallo. Como `check`, devuelve al
+  agente una vez como mucho, así que el arreglo no se vuelve a probar en ese turno;
+  ejecuta también las pruebas en CI.
 - **Una sola comprobación cubre el repositorio:**
 
   ```

@@ -112,7 +112,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
+    elif /git push.*(--force|\s[\x22\x27]?-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -284,7 +284,7 @@ on write:
 
 - **嵌套规范会被自动发现。** 每个包的 glob 相对于它自己的文件夹，它的钩子只对它自己的文件运行。
 - **共享规则只写一次**，并在需要的地方加载。
-- **每轮结束时运行测试：** 在 `check` 之后，`run test` 运行 `pnpm -r test`，并把任何失败告诉智能体。
+- **每轮结束时运行测试：** 在 `check` 之后，`run test` 运行 `pnpm -r test`，并把任何失败告诉智能体。和 `check` 一样，它最多只退回智能体一次，所以修复不会在这一轮再次测试；请同时在 CI 中运行测试。
 - **一次检查覆盖整个仓库：**
 
   ```

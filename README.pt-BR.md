@@ -219,7 +219,7 @@ de várias execuções, incluindo a inicialização do processo.
 | 10,000 arquivos, 410k linhas | 683 ms | 7.5 ms | 15.6 ms |
 
 O `aspc check` guarda os resultados de cada arquivo em `.aspc/cache/`, então uma
-execução em que nada ou só um arquivo mudou lê os arquivos mas só analisa o que
+execução em que nada ou só um arquivo mudou lê os arquivos, mas só analisa o que
 mudou: com 3,000 arquivos leva 12 ms em vez de 154 ms, e com 10,000 arquivos,
 30 ms em vez de 490 ms. A tabela acima é com `--no-cache`. Os hooks rodam a
 cada chamada de ferramenta e a cada edição, então ficam na casa

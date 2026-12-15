@@ -130,7 +130,7 @@ config:
 on pre_tool:
   if tool = Bash:
     if "rm -rf" in cmd: deny
-    elif /git push.*(--force|\s-[a-zA-Z]*f)/ in cmd: ask
+    elif /git push.*(--force|\s[\x22\x27]?-[a-zA-Z]*f)/ in cmd: ask
     elif /^(npm|pnpm|yarn) (add|install) \S/ in cmd:
       [ask, "New dependencies need the user's OK. Say which package and why."]
     else: allow
@@ -333,7 +333,9 @@ on write:
 - **Regras compartilhadas são escritas uma vez** e carregadas onde são
   necessárias.
 - **Os testes rodam no fim de cada turno:** depois de `check`, `run test`
-  roda `pnpm -r test` e avisa o agente de qualquer falha.
+  roda `pnpm -r test` e avisa o agente de qualquer falha. Como o `check`, ele
+  manda o agente de volta no máximo uma vez, então a correção não é testada de
+  novo nesse turno; rode os testes no CI também.
 - **Uma única verificação cobre o repositório:**
 
   ```

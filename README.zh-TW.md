@@ -196,7 +196,7 @@ config:
 
 所以，對小型規格來說，一律會載入的規則大小差不多；對較大的規格則約小 13%。這些是字元數與詞數；沒有實際跑過分詞器（tokenizer），而 token 數會因模型而異。更大的節省在於代理不必一開始就讀的內容：像範例 7 的 FFI 指南這類說明，只有在代理開啟相符的檔案時才會加入，而規則是由 hook 強制執行，不必在文字中一再重複。
 
-**執行檔。** `aspc` 的 release 建置為 8.6 MB，內建 TypeScript、JavaScript、Python 與 Rust 的 tree-sitter 文法。它以連結時最佳化建置，並移除了除錯符號（見 Cargo.toml 中的 `[profile.release]`）。每種文法都是一個 Cargo feature，所以你可以拿掉不用的語言：只保留 TypeScript 時為 6.7 MB，全部拿掉時為 3.7 MB。被拿掉的語言的檔案會讓 `check` 失敗，而不是未經檢查就通過（見 [docs/zh-TW/GETTING_STARTED.md](docs/zh-TW/GETTING_STARTED.md)）。
+**執行檔。** `aspc` 的 release 建置為 8.6 MB，內建 TypeScript、JavaScript、Python 與 Rust 的 tree-sitter 文法。它以連結時最佳化建置，並移除了除錯符號（見 Cargo.toml 中的 `[profile.release]`）。每種文法都是一個 Cargo feature，所以你可以拿掉不用的語言：只保留 TypeScript 時為 6.7 MB，全部拿掉時為 3.7 MB。如果檔案屬於已拿掉的語言，`check` 會失敗，而不是未經檢查就通過（見 [docs/zh-TW/GETTING_STARTED.md](docs/zh-TW/GETTING_STARTED.md)）。
 
 <a id="docs"></a>
 ## 文件
