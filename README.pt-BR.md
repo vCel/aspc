@@ -179,6 +179,7 @@ config:
 | `aspc lock` | Aprova as assinaturas `lock` atuais. |
 | `aspc compile` | Imprime o bloco que vai para o `AGENTS.md`. |
 | `aspc init` | Gera os arquivos do agente, as configurações, os hooks e o hook de pre-commit. |
+| `aspc adopt` | Move o seu próprio texto do `AGENTS.md` para a spec como linhas `guide:`. `--write` aplica. |
 | `aspc hook <event>` | Executa os blocos `on <event>`; chamado pelos hooks que o `init` gera. |
 | `aspc mcp` | Servidor MCP para harnesses sem hooks. |
 | `aspc explain [keyword]` | Uma entrada curta sobre uma palavra-chave. |

@@ -145,6 +145,8 @@ layer features src/features/**:
 
 頂層的 guide 適用於整個儲存庫；層內的 guide 則適用於該層的檔案。兩者都會被複製到 `AGENTS.md` 區塊中，所以代理在每個工作階段開始時都會讀到。如果某個提醒只在特定時刻才重要，請改在 hook 中使用 `prompt`。
 
+`aspc adopt` 可以把 `AGENTS.md` 中原有的文字轉成 guide。
+
 <a id="6-layer"></a>
 ## 6. layer
 
@@ -578,6 +580,7 @@ on write:
 | `aspc lock` | 把目前的 `lock` 簽章記錄到 `.aspc/.lock`。 |
 | `aspc compile` | 印出要寫進 `AGENTS.md` 的編譯後規則區塊。 |
 | `aspc init` | 為 `targets:` 中的每個工具寫入 hook 設定（預設為 `.claude/settings.json`）、`AGENTS.md` 區塊、`CLAUDE.md` 中的 `@AGENTS.md` 那一行（供 Claude Code 使用）、pre-commit hook，以及代理與技能的起始檔案。變更規格後請再執行一次。 |
+| `aspc adopt` | 顯示根目錄 `AGENTS.md` 中手寫的文字會如何移進規格：每個段落或清單項目成為一行 `guide:`，標題成為註解。程式碼區塊、表格、HTML 與 `@file` 行留在 `AGENTS.md`。`--write` 才會執行：它會先把 `AGENTS.md` 複製到 `.aspc/AGENTS.md.bak`，並且只有在規格能帶著新的 guide 正常載入後才變更 `AGENTS.md`。 |
 | `aspc hook <event>` | 針對 stdin 上的 JSON 事件執行 `on <event>` 區塊。`init` 寫入的 hook 會呼叫它。`--exec-run` 會執行 `run` 指令；`--run-timeout` 以秒為單位設定它們的時間上限。`--format` 選擇回應格式：`claude`、`codex`、`zcode`、`cline`、`antigravity`、`opencode` 或 `aspc`（預設 `auto`，依酬載判斷）。事件 `post_tool` 會依執行的工具變成 `write` 或 `read`。 |
 | `aspc mcp` | 啟動一個提供 `aspc_check`、`aspc_rules` 與 `aspc_explain` 的 MCP 伺服器，供沒有 hook 的執行框架使用。 |
 | `aspc explain [keyword]` | 某個關鍵字的簡短說明，或關鍵字清單。 |

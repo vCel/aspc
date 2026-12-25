@@ -140,6 +140,30 @@ añades o borras, borra `.aspc/cache/` y vuelve a ejecutar `aspc check`.
 guardados como estaban, así que el siguiente `aspc check` normal podría
 reutilizarlos.
 
+### ¿Ya tienes un AGENTS.md?
+
+`aspc init` solo escribe su propio bloque, entre `<!-- BEGIN ASPC -->` y
+`<!-- END ASPC -->`, y conserva el resto del archivo. El bloque termina con
+una línea que le dice al agente que siga las reglas de aspc si algo más en
+`AGENTS.md` o `CLAUDE.md` las contradice. Los archivos fuera del repositorio,
+como `~/.codex/AGENTS.md`, nunca se tocan.
+
+Para tenerlo todo en un solo sitio, mueve tu propio texto a la spec:
+
+```sh
+aspc adopt          # muestra qué se movería; no cambia nada
+aspc adopt --write  # lo hace
+```
+
+Cada párrafo o elemento de lista se convierte en una línea `guide:` al final
+de `repo.aspc`, bajo un comentario con su encabezado. Los bloques de código,
+las tablas, el HTML y las líneas `@file` se quedan en `AGENTS.md` tal como
+están. `--write` primero copia `AGENTS.md` a `.aspc/AGENTS.md.bak`, y quita
+texto de `AGENTS.md` solo después de que la spec carga con las guías nuevas.
+Revisa las líneas nuevas al terminar: una guía es un consejo, y la que quieras
+que se compruebe puede convertirse en una regla. `adopt` solo lee el
+`AGENTS.md` de la raíz.
+
 Vuelve a ejecutar `aspc init` cada vez que cambies `repo.aspc`. La configuración de hooks que
 no es de aspc se conserva.
 

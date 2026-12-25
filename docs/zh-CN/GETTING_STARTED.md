@@ -117,6 +117,19 @@ updated .git/hooks/pre-commit
 
 `aspc check` 还会保存 `.aspc/cache/`，即自上次运行以来没有变化的文件的结果。这个文件夹会让 git 忽略它自己，可以放心删除；`aspc check --no-cache` 不使用它。缓存看不到 git 忽略的文件，所以如果某个 import 指向的被忽略文件被你添加或删除了，请删除 `.aspc/cache/` 并重新运行 `aspc check`。单独使用 `--no-cache` 会检查所有文件，但保存的结果保持不变，因此下一次普通的 `aspc check` 仍可能复用它们。
 
+### 已经有 AGENTS.md？
+
+`aspc init` 只写入它自己的区块，即 `<!-- BEGIN ASPC -->` 和 `<!-- END ASPC -->` 之间的内容，文件的其余部分保持不变。区块最后一行告诉智能体：如果 `AGENTS.md` 或 `CLAUDE.md` 中的其他内容与 aspc 的规则不一致，就以 aspc 的规则为准。仓库之外的文件（例如 `~/.codex/AGENTS.md`）永远不会被修改。
+
+如果想把所有内容集中在一处，可以把你自己写的文字移进规范：
+
+```sh
+aspc adopt          # 显示将会移动的内容；不做任何修改
+aspc adopt --write  # 执行移动
+```
+
+每个段落或列表项都会变成 `repo.aspc` 末尾的一行 `guide:`，放在一条写有其标题的注释下面。代码块、表格、HTML 和 `@file` 行会原样留在 `AGENTS.md` 中。`--write` 会先把 `AGENTS.md` 复制到 `.aspc/AGENTS.md.bak`，并且只有在规范能带着新的 guide 正常加载之后，才会从 `AGENTS.md` 中移除文字。完成后请读一遍新加的行：guide 只是建议，想要检查的那条可以改写成规则。`adopt` 只读取仓库根目录下的 `AGENTS.md`。
+
 每次修改 `repo.aspc` 后，都要重新运行 `aspc init`。不属于 aspc 的钩子设置会被保留。
 
 请自己提交这些文件。pre-commit 钩子会阻止修改规范或钩子设置的提交，除非由人设置 `ASPC_ARCHITECT=1`：

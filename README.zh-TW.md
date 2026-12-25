@@ -156,6 +156,7 @@ config:
 | `aspc lock` | 核准目前的 `lock` 簽章。 |
 | `aspc compile` | 印出要寫進 `AGENTS.md` 的區塊。 |
 | `aspc init` | 寫入代理檔案、設定、hook 與 pre-commit hook。 |
+| `aspc adopt` | 把你自己寫在 `AGENTS.md` 的文字以 `guide:` 行移進規格。加上 `--write` 才會執行。 |
 | `aspc hook <event>` | 執行 `on <event>` 區塊；由 `init` 寫入的 hook 呼叫。 |
 | `aspc mcp` | 給沒有 hook 的執行框架使用的 MCP 伺服器。 |
 | `aspc explain [keyword]` | 某個關鍵字的簡短說明。 |

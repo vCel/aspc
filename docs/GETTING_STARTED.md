@@ -132,6 +132,29 @@ delete `.aspc/cache/` and run `aspc check` again. `--no-cache` alone checks
 every file but leaves the stored results as they were, so the next plain
 `aspc check` could still reuse them.
 
+### Already have an AGENTS.md?
+
+`aspc init` only writes its own block, between `<!-- BEGIN ASPC -->` and
+`<!-- END ASPC -->`, and keeps the rest of the file. The block ends with a
+line that tells the agent to follow aspc's rules if anything else in
+`AGENTS.md` or `CLAUDE.md` disagrees with them. Files outside the repo, like
+`~/.codex/AGENTS.md`, are never touched.
+
+To keep everything in one place, move your own text into the spec:
+
+```sh
+aspc adopt          # shows what would move; changes nothing
+aspc adopt --write  # does it
+```
+
+Each paragraph or list item becomes a `guide:` line at the end of
+`repo.aspc`, under a comment with its heading. Code blocks, tables, HTML and
+`@file` lines stay in `AGENTS.md` as they are. `--write` first copies
+`AGENTS.md` to `.aspc/AGENTS.md.bak`, and takes text out of `AGENTS.md` only
+after the spec loads with the new guides. Read the new lines afterwards: a
+guide is advice, and one you want checked can become a rule. `adopt` reads
+the `AGENTS.md` at the root only.
+
 Run `aspc init` again whenever you change `repo.aspc`. Hook settings that
 aren't aspc's are kept.
 

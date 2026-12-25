@@ -145,6 +145,8 @@ layer features src/features/**:
 
 トップレベルの guide はリポジトリ全体に、レイヤー内の guide はそのレイヤーのファイルに適用されます。どちらも `AGENTS.md` のブロックにコピーされるので、エージェントはセッションの開始時に毎回それを読みます。リマインダーが特定のタイミングでだけ意味を持つ場合は、代わりにフック内で `prompt` を使ってください。
 
+`aspc adopt` を使うと、`AGENTS.md` にすでにある文章を guide に変えられます。
+
 <a id="6-layer"></a>
 ## 6. layer
 
@@ -578,6 +580,7 @@ on write:
 | `aspc lock` | 現在の `lock` シグネチャを `.aspc/.lock` に記録します。 |
 | `aspc compile` | `AGENTS.md` に入る、コンパイル済みのルールブロックを出力します。 |
 | `aspc init` | `targets:` の各ツール向けのフック設定（デフォルトは `.claude/settings.json`）、`AGENTS.md` のブロック、`CLAUDE.md` の `@AGENTS.md` の行（Claude Code 向け）、pre-commit フック、エージェントとスキルのスタブを書き出します。スペックを変更したら、もう一度実行してください。 |
+| `aspc adopt` | ルートの `AGENTS.md` にある手書きの文章が、スペックにどう移されるかを表示します。段落やリスト項目は 1 行の `guide:` に、見出しはコメントになります。コードブロック、表、HTML、`@file` の行は `AGENTS.md` に残ります。`--write` で実行します。最初に `AGENTS.md` を `.aspc/AGENTS.md.bak` にコピーし、新しい guide を含めてスペックを読み込めた後にだけ `AGENTS.md` を変更します。 |
 | `aspc hook <event>` | 標準入力から受け取った JSON イベントに対して `on <event>` ブロックを実行します。`init` が書き出すフックはこれを呼び出します。`--exec-run` は `run` コマンドを実行します。`--run-timeout` はその制限時間を秒単位で設定します。`--format` は応答の形式を選びます：`claude`、`codex`、`zcode`、`cline`、`antigravity`、`opencode`、`aspc`（デフォルトは `auto` で、ペイロードから判断します）。イベント `post_tool` は、実行されたツールに応じて `write` または `read` になります。 |
 | `aspc mcp` | フックのないハーネス向けに、`aspc_check`、`aspc_rules`、`aspc_explain` を備えた MCP サーバーを起動します。 |
 | `aspc explain [keyword]` | 1 つのキーワードについての短い説明、またはキーワードの一覧を表示します。 |

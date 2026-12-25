@@ -156,6 +156,7 @@ config:
 | `aspc lock` | 現在の `lock` シグネチャを承認します。 |
 | `aspc compile` | `AGENTS.md` に入るブロックを出力します。 |
 | `aspc init` | エージェント用ファイル、設定、フック、pre-commit フックを書き出します。 |
+| `aspc adopt` | `AGENTS.md` に自分で書いた文章を、`guide:` の行としてスペックに移します。`--write` で実行します。 |
 | `aspc hook <event>` | `on <event>` ブロックを実行します。`init` が書き出すフックから呼び出されます。 |
 | `aspc mcp` | フックのないハーネス向けの MCP サーバーです。 |
 | `aspc explain [keyword]` | 1 つのキーワードについての短い説明を表示します。 |
