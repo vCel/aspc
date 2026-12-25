@@ -73,6 +73,16 @@
   end of each turn, and the docs say that `turn_end` sends the agent back
   once, then lets the turn end (not every tool shows a warning).
 
+## Security
+- The check cache no longer writes through links. If `.aspc` or
+  `.aspc/cache` is a link or not a real folder, `check` runs without a cache.
+  The temporary file and `.gitignore` are created only when nothing is there
+  yet, so a planted link at either path is never followed, and `check.json`
+  is replaced by a rename rather than written in place. The cache is read
+  only from a regular file of at most 256 MiB, checked on the file once it
+  is open, so a link, FIFO or device there, even one swapped in mid-run,
+  can't redirect or block `check`.
+
 # aspc 0.13.0
 
 aspc's hooks now work in Codex, Z Code, Cline, Antigravity and OpenCode, not
