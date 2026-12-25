@@ -352,7 +352,9 @@ pub fn write(plan: &Plan, agents_md: &str, spec_path: &Path, root: &Path) -> Res
     let spec = crate::parser::load_repo_spec(spec_path, root)
         .map_err(|e| restore(format!("the spec doesn't load with the adopted guides: {e}")))?;
     if plan.guides().next().is_some() {
-        written.push(format!("{} (+{} guides)", spec_path.file_name().unwrap_or_default().to_string_lossy(), plan.guides().count()));
+        let n = plan.guides().count();
+        let name = spec_path.file_name().unwrap_or_default().to_string_lossy();
+        written.push(format!("{name} (+{n} guide{})", if n == 1 { "" } else { "s" }));
     }
     // Every adopted guide must be in the spec before its text leaves AGENTS.md.
     if let Some(missing) = plan.guides().find(|g| !spec.guides.iter().any(|s| s == g)) {
