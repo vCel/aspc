@@ -1,3 +1,4 @@
+mod adopt;
 mod ast;
 mod cache;
 mod checker;
@@ -121,6 +122,16 @@ enum Commands {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
+    /// Move the hand-written text of AGENTS.md into the spec as `guide:` lines.
+    /// Shows the plan; `--write` applies it after copying AGENTS.md to
+    /// `.aspc/AGENTS.md.bak`. Code blocks, tables, HTML and `@file` lines stay.
+    Adopt {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Apply the plan instead of only showing it
+        #[arg(long)]
+        write: bool,
+    },
     /// Explain one rule keyword (`uses`, `!ast`, ...), or list them all
     Explain { keyword: Option<String> },
     /// Approve one action that aspc asked about, in a tool whose hooks can't
@@ -211,6 +222,70 @@ fn load(spec: &Path, root: &Path) -> Result<ast::Spec, ExitCode> {
         eprintln!("{e}");
         ExitCode::from(2)
     })
+}
+
+fn run_adopt(spec_path: &Path, root: &Path, write: bool) -> ExitCode {
+    let rp = paths::RootPaths::new(root);
+    if rp.inside(&spec_path.to_string_lossy()).is_none() {
+        anstream::eprintln!("{} {} is outside --root", error_label("adopt error:"), spec_path.display());
+        return ExitCode::from(2);
+    }
+    let agents = match std::fs::read_to_string(root.join("AGENTS.md")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("no AGENTS.md here, so there is nothing to adopt");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            anstream::eprintln!("{} can't read AGENTS.md: {e}", error_label("adopt error:"));
+            return ExitCode::from(2);
+        }
+    };
+    // The spec must load as it is, so a failure after adding the guides is
+    // theirs and can be undone.
+    let spec = if spec_path.exists() {
+        match load(spec_path, root) {
+            Ok(s) => Some(s),
+            Err(c) => return c,
+        }
+    } else {
+        None
+    };
+    let plan = adopt::plan(&agents, spec.as_ref());
+    let (before, after) = exporter::split_agents_md(&agents);
+    // Only whitespace differs when the plan takes nothing out of AGENTS.md.
+    let words = |t: &str| t.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let changes = words(&plan.kept()) != words(&format!("{before}\n{after}"));
+    if plan.items.is_empty() && !changes {
+        println!("AGENTS.md has no hand-written text that can become guides");
+        return ExitCode::SUCCESS;
+    }
+    if !write {
+        let name = spec_path.file_name().unwrap_or_default().to_string_lossy();
+        println!("aspc adopt would add to {name}:\n");
+        print!("{}", plan.spec_text());
+        let kept = plan.kept();
+        if kept.trim().is_empty() {
+            println!("\nand leave no hand-written text in AGENTS.md, only aspc's block.");
+        } else {
+            println!("\nand keep this in AGENTS.md as it is:\n\n{}", kept.trim_end());
+        }
+        println!("\nNothing was changed. Run `aspc adopt --write` to do it; AGENTS.md is copied to .aspc/AGENTS.md.bak first.");
+        return ExitCode::SUCCESS;
+    }
+    match adopt::write(&plan, &agents, spec_path, root) {
+        Ok(files) => {
+            for f in files {
+                println!("updated {f}");
+            }
+            println!("Review the new guides in the spec, then run `aspc init` to update the other settings.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            anstream::eprintln!("{} {e}", error_label("adopt error:"));
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -414,6 +489,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Commands::Adopt { root, write } => run_adopt(&cli.spec, &root, write),
         Commands::Init { root } => {
             let spec = match load(&cli.spec, &root) {
                 Ok(s) => s,

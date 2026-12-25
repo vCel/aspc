@@ -145,6 +145,8 @@ layer features src/features/**:
 
 顶层的 guide 适用于整个仓库；层内的 guide 适用于该层的文件。两者都会被复制到 `AGENTS.md` 区块中，因此智能体在每个会话开始时都会读到它们。如果某条提醒只在特定时刻才重要，请改用钩子中的 `prompt`。
 
+`aspc adopt` 可以把 `AGENTS.md` 中已有的文字转换成 guide。
+
 <a id="6-layer"></a>
 ## 6. layer
 
@@ -579,6 +581,7 @@ on write:
 | `aspc lock` | 把当前的 `lock` 签名记录到 `.aspc/.lock` 中。 |
 | `aspc compile` | 输出写入 `AGENTS.md` 的编译后规则区块。 |
 | `aspc init` | 为 `targets:` 中的每款工具写入钩子设置（默认是 `.claude/settings.json`）、`AGENTS.md` 区块、`CLAUDE.md` 中的 `@AGENTS.md` 行（用于 Claude Code）、pre-commit 钩子，以及智能体和技能的初始文件。修改规范后请重新运行。 |
+| `aspc adopt` | 显示根目录 `AGENTS.md` 中手写的文字将如何移进规范：每个段落或列表项成为一行 `guide:`，标题成为注释。代码块、表格、HTML 和 `@file` 行留在 `AGENTS.md` 中。`--write` 才会执行：它先把 `AGENTS.md` 复制到 `.aspc/AGENTS.md.bak`，并且只有在规范能带着新的 guide 正常加载之后才修改 `AGENTS.md`。 |
 | `aspc hook <event>` | 针对 stdin 上的 JSON 事件运行 `on <event>` 块。`init` 写入的钩子会调用它。`--exec-run` 运行 `run` 命令；`--run-timeout` 以秒为单位设置它们的时限。`--format` 选择响应格式：`claude`、`codex`、`zcode`、`cline`、`antigravity`、`opencode` 或 `aspc`（默认 `auto`，根据负载判断）。事件 `post_tool` 会根据所运行的工具变为 `write` 或 `read`。 |
 | `aspc mcp` | 为没有钩子的框架启动一个提供 `aspc_check`、`aspc_rules` 和 `aspc_explain` 的 MCP 服务器。 |
 | `aspc explain [keyword]` | 关于某个关键字的简短说明，或关键字列表。 |

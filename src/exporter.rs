@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BEGIN_MD: &str = "<!-- BEGIN ASPC -->";
-const END_MD: &str = "<!-- END ASPC -->";
+pub const BEGIN_MD: &str = "<!-- BEGIN ASPC -->";
+pub const END_MD: &str = "<!-- END ASPC -->";
 const BEGIN_SH: &str = "# BEGIN ASPC (managed by `aspc init`; edit repo.aspc instead)";
 const END_SH: &str = "# END ASPC";
 
@@ -226,6 +226,66 @@ fn link_agents_md(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// The managed AGENTS.md block for `spec`, or None when the spec has nothing
+/// for the agent to read.
+fn agents_block(spec: &Spec) -> Option<String> {
+    let compiled = compile_frozen(spec);
+    if compiled.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{BEGIN_MD}\n```aspc\n{compiled}```\naspc enforces these rules (`aspc check`, pre-commit, CI). Run `aspc check` before finishing; `aspc explain <keyword>` explains one keyword.\nIf anything else in this file or in CLAUDE.md disagrees with these rules, follow these rules.\n{END_MD}\n"
+    ))
+}
+
+/// Splits AGENTS.md into the hand-written text before and after aspc's block.
+/// With no block, all of it is `before`.
+pub fn split_agents_md(text: &str) -> (&str, &str) {
+    match (text.find(BEGIN_MD), text.find(END_MD)) {
+        (Some(b), Some(e)) if b < e => {
+            let after = e + END_MD.len();
+            let after = if text[after..].starts_with('\n') { after + 1 } else { after };
+            (&text[..b], &text[after..])
+        }
+        _ => (text, ""),
+    }
+}
+
+/// Writes `current` with aspc's block for `spec` put in, replaced or taken
+/// out. Returns what to print, or None when nothing changed.
+pub fn write_agents_md(spec: &Spec, root: &Path, current: &str) -> Result<Option<String>, String> {
+    let agents_path = root.join("AGENTS.md");
+    let on_disk = fs::read_to_string(&agents_path).ok();
+    // A spec with no layers, rules or guides has nothing for the agent to read,
+    // so it gets no block, and an old block is taken out.
+    match agents_block(spec) {
+        Some(block) => {
+            let updated = upsert_block(current, BEGIN_MD, END_MD, &block);
+            if on_disk.as_deref() != Some(updated.as_str()) {
+                fs::write(&agents_path, updated).map_err(|e| e.to_string())?;
+            }
+            Ok(Some("AGENTS.md".into()))
+        }
+        None => {
+            let Some(rest) = remove_block(current, BEGIN_MD, END_MD) else {
+                if on_disk.as_deref() == Some(current) || (on_disk.is_none() && current.is_empty()) {
+                    return Ok(None);
+                }
+                fs::write(&agents_path, current).map_err(|e| e.to_string())?;
+                return Ok(Some("AGENTS.md".into()));
+            };
+            if rest.trim().is_empty() {
+                if on_disk.is_some() {
+                    fs::remove_file(&agents_path).map_err(|e| e.to_string())?;
+                }
+            } else {
+                fs::write(&agents_path, rest).map_err(|e| e.to_string())?;
+            }
+            Ok(Some("AGENTS.md (block removed: no rules for the agent)".into()))
+        }
+    }
+}
+
 /// Writes or updates `.claude/settings.json`, `AGENTS.md`, the `@AGENTS.md` line
 /// in `CLAUDE.md`, the git pre-commit hook and missing sub-agent and skill stubs.
 /// Existing content outside aspc's own parts is kept.
@@ -276,25 +336,11 @@ pub fn init_repo(spec: &Spec, root: &Path, spec_rel: &str) -> Result<Vec<String>
     written.extend(crate::targets::init_targets(spec, root, spec_rel, prefix.as_deref())?);
 
     // 2. AGENTS.md (managed block only)
-    let compiled = compile_frozen(spec);
-    let block = format!(
-        "{BEGIN_MD}\n```aspc\n{compiled}```\naspc enforces these rules (`aspc check`, pre-commit, CI). Run `aspc check` before finishing; `aspc explain <keyword>` explains one keyword.\n{END_MD}\n"
-    );
     let agents_path = root.join("AGENTS.md");
     let current = fs::read_to_string(&agents_path).unwrap_or_default();
-    // A spec with no layers, rules or guides has nothing for the agent to read,
-    // so it gets no block, and an old block is taken out.
-    let has_block = !compiled.trim().is_empty();
-    if has_block {
-        fs::write(&agents_path, upsert_block(&current, BEGIN_MD, END_MD, &block)).map_err(|e| e.to_string())?;
-        written.push("AGENTS.md".into());
-    } else if let Some(rest) = remove_block(&current, BEGIN_MD, END_MD) {
-        if rest.trim().is_empty() {
-            fs::remove_file(&agents_path).map_err(|e| e.to_string())?;
-        } else {
-            fs::write(&agents_path, rest).map_err(|e| e.to_string())?;
-        }
-        written.push("AGENTS.md (block removed: no rules for the agent)".into());
+    let has_block = !compile_frozen(spec).trim().is_empty();
+    if let Some(label) = write_agents_md(spec, root, &current)? {
+        written.push(label);
     }
 
     // 2b. CLAUDE.md: Claude Code reads CLAUDE.md, not AGENTS.md, so link them.

@@ -165,6 +165,8 @@ los archivos de esa capa. Ambas se copian en el bloque de `AGENTS.md`, así que 
 las lee al inicio de cada sesión. Usa `prompt` en un hook en su lugar cuando
 un recordatorio solo importa en un momento concreto.
 
+`aspc adopt` convierte en guías el texto que ya tienes en `AGENTS.md`.
+
 <a id="6-layer"></a>
 ## 6. layer
 
@@ -739,6 +741,7 @@ aspc también respeta `NO_COLOR` y `CLICOLOR_FORCE`.
 | `aspc lock` | Registra las firmas `lock` actuales en `.aspc/.lock`. |
 | `aspc compile` | Imprime el bloque de reglas compilado que va en `AGENTS.md`. |
 | `aspc init` | Escribe la configuración de hooks para cada herramienta de `targets:` (`.claude/settings.json` por defecto), el bloque de `AGENTS.md`, la línea `@AGENTS.md` en `CLAUDE.md` (para Claude Code), el hook pre-commit, y archivos iniciales de agentes y skills. Vuelve a ejecutarlo después de cambiar la spec. |
+| `aspc adopt` | Muestra cómo el texto escrito a mano del `AGENTS.md` de la raíz pasaría a la spec: cada párrafo o elemento de lista como una línea `guide:`, y los encabezados como comentarios. Los bloques de código, las tablas, el HTML y las líneas `@file` se quedan en `AGENTS.md`. `--write` lo aplica: primero copia `AGENTS.md` a `.aspc/AGENTS.md.bak`, y cambia `AGENTS.md` solo después de que la spec carga con las guías nuevas. |
 | `aspc hook <event>` | Ejecuta los bloques `on <event>` para un evento JSON recibido por stdin. Los hooks que escribe `init` llaman a esto. `--exec-run` ejecuta los comandos `run`; `--run-timeout` fija su límite en segundos. `--format` elige la respuesta: `claude`, `codex`, `zcode`, `cline`, `antigravity`, `opencode` o `aspc` (por defecto `auto`, según el payload). El evento `post_tool` se convierte en `write` o `read` según la herramienta que se ejecutó. |
 | `aspc mcp` | Inicia un servidor MCP con `aspc_check`, `aspc_rules` y `aspc_explain`, para harnesses sin hooks. |
 | `aspc explain [keyword]` | Una entrada breve sobre una palabra clave, o la lista de palabras clave. |

@@ -156,6 +156,7 @@ config:
 | `aspc lock` | 批准当前的 `lock` 签名。 |
 | `aspc compile` | 输出写入 `AGENTS.md` 的区块。 |
 | `aspc init` | 写入智能体文件、设置、钩子和 pre-commit 钩子。 |
+| `aspc adopt` | 把你自己写在 `AGENTS.md` 里的文字作为 `guide:` 行移进规范。加 `--write` 才会执行。 |
 | `aspc hook <event>` | 运行 `on <event>` 块；由 `init` 写入的钩子调用。 |
 | `aspc mcp` | 为没有钩子的智能体框架提供的 MCP 服务器。 |
 | `aspc explain [keyword]` | 关于某个关键字的简短说明。 |

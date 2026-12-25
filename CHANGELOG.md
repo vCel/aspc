@@ -1,6 +1,13 @@
 # Unreleased
 
 ## Added
+- `aspc adopt` moves the hand-written text of `AGENTS.md` into the spec:
+  each paragraph or list item becomes a `guide:` line, with its heading as a
+  comment above it. It only shows the plan unless given `--write`, which
+  first copies `AGENTS.md` to `.aspc/AGENTS.md.bak` and takes text out of
+  `AGENTS.md` only after the spec loads with the new guides. Code blocks,
+  tables, HTML, `@file` lines and anything that can't be written as a guide
+  stay in `AGENTS.md`. Guides the spec already has aren't added twice.
 - Each language grammar is a Cargo feature (`lang-ts`, `lang-js`,
   `lang-python`, `lang-rust`; all on by default), so a build can leave out
   languages it doesn't need: 8.6 MB with all four, 6.7 MB with only
@@ -36,6 +43,9 @@
   settings. Default `on`.
 
 ## Changed
+- The `AGENTS.md` block that `aspc init` writes ends with a line telling the
+  agent to follow aspc's rules if anything else in `AGENTS.md` or
+  `CLAUDE.md` disagrees with them.
 - The ask before `aspc baseline` reads the command's words, so global options
   (`aspc --spec x baseline`, `aspc --color always baseline`) or a `--prune`
   elsewhere on the line no longer get past it. It, and the guards on
